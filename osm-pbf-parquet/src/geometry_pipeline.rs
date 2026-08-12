@@ -703,13 +703,9 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         writer.finish().await?;
     }
 
-    node_store
-        .freeze()
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+    node_store.freeze()?;
     if let Some(store) = relation_way_store.as_mut() {
-        store
-            .freeze()
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+        store.freeze()?;
         record_relation_way_store_stats(&mut stats, store);
     }
 
@@ -789,8 +785,7 @@ fn create_relation_way_store(
         args.relation_scratch_limit_bytes()?,
     )
     .with_persistence(ScratchPersistence::Keep);
-    let store = RelationWayStore::create(config, &dependencies.required_way_ids)
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+    let store = RelationWayStore::create(config, &dependencies.required_way_ids)?;
     let cleanup = (!args.keep_relation_store).then(|| RelationStoreCleanup {
         path: store.directory().to_path_buf(),
     });
@@ -818,9 +813,7 @@ async fn write_relation_geometries(
     stats: &mut GeometryRunStats,
     worker_threads: usize,
 ) -> OsmPbfParquetResult<()> {
-    let frozen_store = store
-        .frozen_view()
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+    let frozen_store = store.frozen_view()?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_threads)
         .thread_name(|index| format!("relation-topology-{index}"))
@@ -890,15 +883,10 @@ fn build_relation_geometry(
     let started = Instant::now();
     let mut linework = HashMap::with_capacity(relation.way_members.len());
     for member in &relation.way_members {
-        match store
-            .lookup_way(member.id)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?
-        {
+        match store.lookup_way(member.id)? {
             Some(RelationWayLookup::Coordinates(range)) => {
                 let mut coordinates = Vec::with_capacity(range.len());
-                range
-                    .decode_into(&mut coordinates)
-                    .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+                range.decode_into(&mut coordinates)?;
                 linework.insert(member.id, coordinates);
             }
             Some(RelationWayLookup::Missing | RelationWayLookup::Null) | None => {}
@@ -916,8 +904,7 @@ fn build_relation_geometry(
                 role: Some(member.role.as_str()),
             }),
         |way_id| linework.get(&way_id).map(Vec::as_slice),
-    )
-    .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+    )?;
     let assembly_stats = assembly.stats;
 
     let (geometry, geometry_type, null_reason, topology_stats) = match assembly.outcome {
@@ -932,8 +919,7 @@ fn build_relation_geometry(
                 IOverlayRelationTopologyBackend.build_parallel_first_level(&rings, pool)
             } else {
                 IOverlayRelationTopologyBackend.build(&rings)
-            }
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+            }?;
             let geometry_type = result
                 .geometry
                 .as_ref()
@@ -1168,9 +1154,7 @@ async fn node_index_report(
             "input ended without an OSM header".to_string(),
         ));
     }
-    node_store
-        .freeze()
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+    node_store.freeze()?;
     stats.node_phase_micros = started.elapsed().as_micros() as u64;
     stats.total_micros = stats.node_phase_micros;
     stats.stopped_at_ways = reached_way;
@@ -1217,9 +1201,7 @@ fn index_node(
     store: &mut dyn NodeLocationStore,
 ) -> OsmPbfParquetResult<()> {
     if let Some(coordinate) = CoordinateE7::from_degrees(lon, lat) {
-        store
-            .insert(id, coordinate)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+        store.insert(id, coordinate)?;
     }
     Ok(())
 }
@@ -1239,15 +1221,13 @@ fn create_node_store(args: &GeometryArgs) -> OsmPbfParquetResult<Box<dyn NodeLoc
         )
         .with_duplicate_policy(DuplicatePolicy::Reject)
         .with_persistence(persistence);
-        return MmapRankNodeLocationStore::create(config)
-            .map(|store| Box::new(store) as Box<dyn NodeLocationStore>)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()));
+        let store = MmapRankNodeLocationStore::create(config)?;
+        return Ok(Box::new(store));
     }
 
     let budget = args.node_memory_bytes()?;
     let store = if args.expected_nodes > 0 {
-        let required_bytes = SparseNodeLocationStore::table_bytes_for_entries(args.expected_nodes)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+        let required_bytes = SparseNodeLocationStore::table_bytes_for_entries(args.expected_nodes)?;
         if required_bytes > budget {
             return Err(OsmPbfParquetError::InvalidArgument(format!(
                 "the exact {0}-node index needs {required_bytes} bytes, exceeding the {1} MiB node-memory budget",
@@ -1258,8 +1238,7 @@ fn create_node_store(args: &GeometryArgs) -> OsmPbfParquetResult<Box<dyn NodeLoc
             args.expected_nodes,
             args.expected_nodes,
             DuplicatePolicy::Reject,
-        )
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+        )?;
         debug_assert_eq!(store.allocated_bytes(), required_bytes);
         store
     } else {
@@ -1271,8 +1250,7 @@ fn create_node_store(args: &GeometryArgs) -> OsmPbfParquetResult<Box<dyn NodeLoc
             0,
             growth_safe_table_budget,
             DuplicatePolicy::Reject,
-        )
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?
+        )?
     };
     Ok(Box::new(store))
 }
@@ -1345,9 +1323,7 @@ async fn process_geometry_block(
                 *last_way_id = Some(way.id());
                 if *phase == Phase::Nodes {
                     *phase = Phase::Ways;
-                    node_store
-                        .freeze()
-                        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+                    node_store.freeze()?;
                     if let Some(mut writer) = node_writer.take() {
                         writer.finish().await?;
                     }
@@ -1398,9 +1374,7 @@ async fn process_geometry_block(
                         } else {
                             RelationWayInput::Null
                         };
-                        store.append(way.id(), input).map_err(|error| {
-                            OsmPbfParquetError::InvalidArgument(error.to_string())
-                        })?;
+                        store.append(way.id(), input)?;
                     }
                     stats.relation_member_ways += 1;
                     if !publishable {
@@ -1495,9 +1469,7 @@ fn prepare_node(
 ) -> OsmPbfParquetResult<Option<[u8; 21]>> {
     let coordinate = CoordinateE7::from_degrees(lon, lat);
     if let Some(coordinate) = coordinate {
-        store
-            .insert(id, coordinate)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
+        store.insert(id, coordinate)?;
     }
     stats.nodes += 1;
     if emit {
