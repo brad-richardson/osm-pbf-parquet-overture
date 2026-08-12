@@ -27,7 +27,6 @@ tokio-util = { version = "0.7.18", features = ["io-util"] }
 url = "2.5.8"
 
 [dev-dependencies]
-arrow-select = "59.1.0"
 criterion = { version = "0.8.2", features = ["async_futures", "async_tokio"] }
 
 [lib]

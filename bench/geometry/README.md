@@ -517,7 +517,14 @@ Experimental relations retain their complete raw member list; intermediate
 relation-member LineStrings remain only in local scratch and are not published
 as `type=relation_way`.
 
-`--output-layout inline-spatial` is a deliberately bounded alternative. It
+> **Removed 2026-08-12.** The `inline-spatial` layout described in this section
+> is no longer part of the tool. Its measurements are kept here because they are
+> what justified the decision: read-optimized output is out of scope for a
+> write-path geometry builder. Everything below about `--output-layout
+> inline-spatial`, `--spatial-*` flags, and `evaluate_inline_layouts.py`
+> documents a removed code path and is retained only as a lab record.
+
+`--output-layout inline-spatial` was a deliberately bounded alternative. It
 normalizes a 64-bit Hilbert key to the input header bbox, routes rows into a
 small number of contiguous key ranges, and sorts only the rows held in a
 fixed-size buffer. Missing geometry, centers outside the header bbox, and
@@ -749,9 +756,10 @@ DuckDB repetitions on each of four central windows reduced median process
 time from 1.509 to 0.549 seconds for nodes (2.75x) and from 1.011 to 0.374
 seconds for ways (2.70x). That read benefit cost 88% more write wall time,
 153% more CPU, 9% more peak RSS, 3.0% more output bytes, and seven extra files
-than mmap inline ID. Four-lane spatial is therefore a viable optional
-read-optimized product, not the default write path. The 64-lane direct-object-
-store design remains rejected.
+than mmap inline ID. Four-lane spatial was therefore judged a viable optional
+read-optimized product but never the default write path, and it has since been
+removed from the tool as out of scope. The 64-lane direct-object-store design
+was rejected outright.
 
 The same run also measured two non-apples-to-apples reference lanes. QuackOSM
 0.18.1 at commit `70220ab` emitted its normal tagged-feature product: 43,482,364

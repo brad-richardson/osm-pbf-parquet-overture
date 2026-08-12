@@ -21,7 +21,6 @@ pub mod relation_topology;
 pub mod relation_topology_i_overlay;
 pub mod relation_way_store;
 pub mod sink;
-pub mod spatial_layout;
 pub mod util;
 
 use crate::osm_arrow::OSMType;

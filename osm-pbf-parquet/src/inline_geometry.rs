@@ -30,7 +30,6 @@ use parquet::schema::types::ColumnPath;
 use url::Url;
 
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
-use crate::geometry::CoordinateE7;
 use crate::osm_arrow::{OSMArrowBuilder, OSMType, cached_osm_schema};
 use crate::relation_prescan::{SelectedRelation, SelectedRelationMemberType};
 
@@ -80,14 +79,6 @@ impl InlineGeometryOptions {
     pub fn with_file_stem(mut self, file_stem: impl Into<String>) -> Self {
         self.file_stem = file_stem.into();
         self
-    }
-
-    /// Baseline multipart buffering implied by the configured part size and
-    /// concurrency. This is not a hard heap cap: one encoded Parquet write can
-    /// transiently enqueue a payload larger than a single part.
-    pub fn estimated_multipart_buffer_bytes(&self) -> usize {
-        self.object_store_buffer_bytes
-            .saturating_mul(self.object_store_max_concurrency.saturating_add(1))
     }
 
     fn validate(&self) -> OsmPbfParquetResult<()> {
@@ -160,15 +151,6 @@ pub struct InlineBounds {
     pub ymax: f64,
 }
 
-/// E7 bounds for integer-only spatial routing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InlineBoundsE7 {
-    pub xmin: i32,
-    pub ymin: i32,
-    pub xmax: i32,
-    pub ymax: i32,
-}
-
 /// A raw OSM row plus geometry that owns everything borrowed from its PBF
 /// block. Constructing it validates WKB and calculates bounds exactly once.
 #[derive(Clone, Debug)]
@@ -216,78 +198,6 @@ impl OwnedInlineRow {
             parsed_geometry,
             estimated_bytes,
         })
-    }
-
-    pub fn from_node(node: &Node<'_>, geometry: Option<Vec<u8>>) -> OsmPbfParquetResult<Self> {
-        let info = node.info();
-        let user = info.user().unwrap_or(Ok("")).unwrap_or("");
-        Self::from_parts(
-            node.id(),
-            OSMType::Node,
-            owned_tags(node.tags()),
-            Some(node.lat()),
-            Some(node.lon()),
-            Vec::new(),
-            Vec::new(),
-            OwnedInlineMetadata {
-                changeset: info.changeset(),
-                timestamp_ms: info.milli_timestamp(),
-                uid: info.uid(),
-                user: Some(user.to_owned()),
-                version: info.version(),
-                visible: Some(info.visible()),
-            },
-            geometry,
-        )
-    }
-
-    pub fn from_dense_node(
-        node: &DenseNode<'_>,
-        geometry: Option<Vec<u8>>,
-    ) -> OsmPbfParquetResult<Self> {
-        let info = node.info();
-        let user = info.map(|info| info.user().unwrap_or("").to_owned());
-        Self::from_parts(
-            node.id(),
-            OSMType::Node,
-            owned_tags(node.tags()),
-            Some(node.lat()),
-            Some(node.lon()),
-            Vec::new(),
-            Vec::new(),
-            OwnedInlineMetadata {
-                changeset: info.map(|info| info.changeset()),
-                timestamp_ms: info.map(|info| info.milli_timestamp()),
-                uid: info.map(|info| info.uid()),
-                user,
-                version: info.map(|info| info.version()),
-                visible: info.map(|info| info.visible()),
-            },
-            geometry,
-        )
-    }
-
-    pub fn from_way(way: &Way<'_>, geometry: Option<Vec<u8>>) -> OsmPbfParquetResult<Self> {
-        let info = way.info();
-        let user = info.user().unwrap_or(Ok("")).unwrap_or("");
-        Self::from_parts(
-            way.id(),
-            OSMType::Way,
-            owned_tags(way.tags()),
-            None,
-            None,
-            way.refs().collect(),
-            Vec::new(),
-            OwnedInlineMetadata {
-                changeset: info.changeset(),
-                timestamp_ms: info.milli_timestamp(),
-                uid: info.uid(),
-                user: Some(user.to_owned()),
-                version: info.version(),
-                visible: Some(info.visible()),
-            },
-            geometry,
-        )
     }
 
     pub fn from_relation(
@@ -381,57 +291,12 @@ impl OwnedInlineRow {
             .map(Into::into)
     }
 
-    pub fn bounds_e7(&self) -> Option<InlineBoundsE7> {
-        let bounds = self.parsed_geometry.and_then(|parsed| parsed.bounds)?;
-        let min = CoordinateE7::from_degrees(bounds.min_x, bounds.min_y)?;
-        let max = CoordinateE7::from_degrees(bounds.max_x, bounds.max_y)?;
-        Some(InlineBoundsE7 {
-            xmin: min.longitude_e7(),
-            ymin: min.latitude_e7(),
-            xmax: max.longitude_e7(),
-            ymax: max.latitude_e7(),
-        })
-    }
-
-    pub fn estimated_bytes(&self) -> usize {
-        self.estimated_bytes
-    }
 }
 
 fn owned_tags<'a>(tags: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
     tags.into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
-}
-
-/// Match [`OwnedInlineRow::estimated_bytes`] for an ordinary node without
-/// allocating its owned tags or metadata during a density-planning pass.
-pub fn estimated_inline_node_bytes(node: &Node<'_>, geometry_bytes: usize) -> usize {
-    let info = node.info();
-    let user = info.user().unwrap_or(Ok("")).unwrap_or("");
-    estimate_borrowed_node_bytes(node.tags(), user.len(), geometry_bytes)
-}
-
-/// Match [`OwnedInlineRow::estimated_bytes`] for a dense node without
-/// allocating its owned tags or metadata during a density-planning pass.
-pub fn estimated_inline_dense_node_bytes(node: &DenseNode<'_>, geometry_bytes: usize) -> usize {
-    let user_bytes = node
-        .info()
-        .map_or(0, |info| info.user().unwrap_or("").len());
-    estimate_borrowed_node_bytes(node.tags(), user_bytes, geometry_bytes)
-}
-
-fn estimate_borrowed_node_bytes<'a>(
-    tags: impl IntoIterator<Item = (&'a str, &'a str)>,
-    user_bytes: usize,
-    geometry_bytes: usize,
-) -> usize {
-    tags.into_iter()
-        .fold(192usize, |total, (key, value)| {
-            total.saturating_add(key.len()).saturating_add(value.len())
-        })
-        .saturating_add(user_bytes)
-        .saturating_add(geometry_bytes)
 }
 
 fn estimate_owned_row_bytes(
@@ -556,16 +421,6 @@ impl InlineGeometryWriter {
         ))
     }
 
-    /// Create a writer sharing a previously parsed output-store client.
-    pub(crate) fn with_output_target_at(
-        options: InlineGeometryOptions,
-        target: InlineGeometryOutputTarget,
-        next_file_number: u64,
-    ) -> OsmPbfParquetResult<Self> {
-        options.validate()?;
-        Ok(Self::from_target(options, target, next_file_number))
-    }
-
     fn from_target(
         options: InlineGeometryOptions,
         target: InlineGeometryOutputTarget,
@@ -595,10 +450,6 @@ impl InlineGeometryWriter {
 
     pub fn pending_rows(&self) -> usize {
         self.pending_rows
-    }
-
-    pub fn pending_approximate_bytes(&self) -> usize {
-        self.pending_bytes
     }
 
     pub fn has_active_file(&self) -> bool {
@@ -1521,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_row_exposes_once_parsed_degree_and_e7_bounds() {
+    fn owned_row_exposes_once_parsed_degree_bounds() {
         let geometry = linestring(&[(-69.1234567, 43.7654321), (-68.0, 45.0)]);
         let row = row(7, OSMType::Way, Some(geometry));
         assert_eq!(row.id(), 7);
@@ -1534,34 +1385,6 @@ mod tests {
                 xmax: -68.0,
                 ymax: 45.0,
             })
-        );
-        assert_eq!(
-            row.bounds_e7(),
-            Some(InlineBoundsE7 {
-                xmin: -691_234_567,
-                ymin: 437_654_321,
-                xmax: -680_000_000,
-                ymax: 450_000_000,
-            })
-        );
-        assert!(row.estimated_bytes() > 100);
-    }
-
-    #[test]
-    fn borrowed_node_density_estimator_matches_owned_row_metric() {
-        // The integration fixture exercises real ordinary and dense node
-        // constructors. Keep the arithmetic contract visible here too.
-        let tags = [("name", "abc"), ("highway", "crossing")];
-        let expected = 192
-            + tags
-                .iter()
-                .map(|(key, value)| key.len() + value.len())
-                .sum::<usize>()
-            + "mapper".len()
-            + 21;
-        assert_eq!(
-            estimate_borrowed_node_bytes(tags, "mapper".len(), 21),
-            expected
         );
     }
 

@@ -18,13 +18,12 @@
 //! architecture.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 use futures_util::StreamExt;
-use log::{info, warn};
+use log::info;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
@@ -40,10 +39,7 @@ use crate::geometry::{
 };
 use crate::geometry_input::GeometryInput;
 use crate::geometry_sidecar::{GeometryPartition, GeometrySidecarOptions, GeometrySidecarWriter};
-use crate::inline_geometry::{
-    InlineGeometryOptions, InlineGeometryOutputTarget, InlineGeometryWriter, OwnedInlineRow,
-    estimated_inline_dense_node_bytes, estimated_inline_node_bytes,
-};
+use crate::inline_geometry::{InlineGeometryOptions, InlineGeometryWriter, OwnedInlineRow};
 use crate::mmap_rank_node_location::{
     MmapRankConfig, MmapRankNodeLocationStore, ScratchPersistence,
 };
@@ -64,12 +60,6 @@ use crate::relation_way_store::{
     FrozenRelationWayStore, RelationWayInput, RelationWayLookup, RelationWayStore,
     RelationWayStoreConfig,
 };
-use crate::spatial_layout::{
-    BoundedSpatialBuffer, Crs84BoundsE7, DensityWeightedCuts, HilbertHistogram,
-    MAX_DENSITY_HISTOGRAM_BINS, OverflowPolicy, SpatialLane, SpatialLayout, SpatialLayoutStats,
-    hilbert_key_in_domain,
-};
-
 const BYTES_IN_MB: usize = 1024 * 1024;
 const INITIAL_RELATION_TAIL_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
 const BYTES_IN_GIB: u64 = 1024 * 1024 * 1024;
@@ -93,36 +83,10 @@ pub struct GeometryArgs {
     #[arg(short, long, default_value = "./geometry")]
     pub output: String,
 
-    /// Published row layout. Sidecar writes only id+geometry; inline modes
-    /// append geometry+bbox to the existing raw OSM columns. Spatial mode
-    /// performs a bounded Hilbert-key reorder within coarse output buckets.
+    /// Published row layout. Sidecar writes only id+geometry; inline appends
+    /// geometry+bbox to the existing raw OSM columns.
     #[arg(long, value_enum, default_value_t = GeometryOutputLayout::Sidecar)]
     pub output_layout: GeometryOutputLayout,
-
-    /// Number of coarse Hilbert ranges for `--output-layout inline-spatial`.
-    /// The supported direct-stream experiment keeps this equal to active
-    /// writers; more logical lanes force immutable-file eviction churn.
-    #[arg(long, default_value_t = 4)]
-    pub spatial_buckets: usize,
-
-    /// Total approximate heap budget for owned rows awaiting bounded spatial
-    /// sorting, divided across the coarse buckets and overflow lane.
-    #[arg(long, default_value_t = 256)]
-    pub spatial_buffer_mb: usize,
-
-    /// Coarse Hilbert cut planner. `node-density` performs one lightweight
-    /// node-prefix prescan and weights bins by the exact inline row estimator.
-    #[arg(long, value_enum, default_value_t = SpatialCutStrategy::Equal)]
-    pub spatial_cut_strategy: SpatialCutStrategy,
-
-    /// Power-of-two Hilbert histogram bins for `node-density` cuts.
-    #[arg(long, default_value_t = 65_536)]
-    pub spatial_density_bins: usize,
-
-    /// Maximum live Arrow/Parquet lane writers in spatial output. For direct
-    /// object-store streaming, set this equal to `--spatial-buckets`.
-    #[arg(long, default_value_t = 4)]
-    pub spatial_active_writers: usize,
 
     /// Geometry working set to emit. `overture-base` is pinned in the binary
     /// and includes direct relation-member way dependencies without following
@@ -236,16 +200,6 @@ pub enum GeometryOutputLayout {
     /// Existing raw OSM columns followed by geometry and bbox, in input ID
     /// order, streamed directly to the final files.
     InlineId,
-    /// The inline schema, routed into coarse Hilbert ranges and sorted in
-    /// bounded chunks within each range.
-    InlineSpatial,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum SpatialCutStrategy {
-    #[default]
-    Equal,
-    NodeDensity,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -315,39 +269,9 @@ impl GeometryArgs {
             || self.record_batch_target_mb == 0
             || self.file_target_mb == 0
             || self.max_row_group_count == Some(0)
-            || self.spatial_buckets == 0
-            || self.spatial_buffer_mb == 0
-            || self.spatial_density_bins == 0
-            || self.spatial_active_writers == 0
         {
             return Err(OsmPbfParquetError::InvalidArgument(
-                "worker, buffer, batch, file, row-group, and spatial limits must be greater than zero"
-                    .to_string(),
-            ));
-        }
-        if !self.spatial_buckets.is_power_of_two() || self.spatial_buckets > 256 {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "--spatial-buckets must be a power of two no greater than 256".to_string(),
-            ));
-        }
-        if !self.spatial_density_bins.is_power_of_two()
-            || self.spatial_density_bins > MAX_DENSITY_HISTOGRAM_BINS
-        {
-            return Err(OsmPbfParquetError::InvalidArgument(format!(
-                "--spatial-density-bins must be a power of two no greater than {MAX_DENSITY_HISTOGRAM_BINS}"
-            )));
-        }
-        if self.spatial_active_writers > self.spatial_buckets + 1 {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "--spatial-active-writers cannot exceed spatial buckets plus the overflow lane"
-                    .to_string(),
-            ));
-        }
-        if self.output_layout != GeometryOutputLayout::InlineSpatial
-            && self.spatial_cut_strategy != SpatialCutStrategy::Equal
-        {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "--spatial-cut-strategy node-density requires --output-layout inline-spatial"
+                "worker, buffer, batch, file, and row-group limits must be greater than zero"
                     .to_string(),
             ));
         }
@@ -513,31 +437,6 @@ pub struct GeometryRunStats {
     pub node_phase_micros: u64,
     pub way_phase_micros: u64,
     pub relation_phase_micros: u64,
-    pub spatial_density_prescan_micros: u64,
-    /// Logical framed PBF bytes consumed; excludes object-store prefetch.
-    pub spatial_density_prescan_logical_bytes: u64,
-    pub spatial_density_prescan_nodes: u64,
-    pub spatial_density_prescan_emitted_nodes: u64,
-    pub spatial_density_prescan_weight: u64,
-    pub spatial_density_histogram_saturated: bool,
-    pub spatial_density_effective_buckets: u64,
-    pub spatial_density_fell_back_to_equal_ranges: bool,
-    pub spatial_buffer_peak_rows: u64,
-    pub spatial_buffer_peak_bytes: u64,
-    pub spatial_buffer_flushes: u64,
-    pub spatial_buffer_capacity_flushes: u64,
-    pub spatial_buffer_oversized_rows: u64,
-    pub spatial_writer_peak_active: u64,
-    pub spatial_writer_opens: u64,
-    pub spatial_writer_reuses: u64,
-    pub spatial_writer_evictions: u64,
-    pub spatial_writer_files: u64,
-    pub spatial_writer_peak_arrow_pending_bytes: u64,
-    pub spatial_writer_peak_parquet_bytes: u64,
-    pub spatial_writer_peak_encoded_row_group_bytes: u64,
-    pub spatial_writer_estimated_multipart_buffer_bytes: u64,
-    pub spatial_overflow_rows: u64,
-    pub spatial_overflow_bytes: u64,
     pub total_micros: u64,
     node_index_cleanup: Option<NodeIndexCleanup>,
     relation_store_cleanup: Option<RelationStoreCleanup>,
@@ -588,128 +487,6 @@ struct BasePrescan {
     elapsed_micros: u64,
 }
 
-struct SpatialDensityPlan {
-    cuts: DensityWeightedCuts,
-    elapsed_micros: u64,
-    logical_bytes: u64,
-    input_nodes: u64,
-    emitted_nodes: u64,
-    emitted_weight: u64,
-}
-
-async fn prescan_node_density(
-    args: &GeometryArgs,
-    input: &GeometryInput,
-    domain: Crs84BoundsE7,
-) -> OsmPbfParquetResult<SpatialDensityPlan> {
-    let started = Instant::now();
-    let reader = input.reader().await?;
-    let mut blob_reader = AsyncBlobReader::new_at(reader, osmpbf::ByteOffset(0));
-    let mut histogram = HilbertHistogram::new(args.spatial_density_bins)
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
-    let mut input_nodes = 0u64;
-    let mut emitted_nodes = 0u64;
-    let mut emitted_weight = 0u64;
-    let mut logical_bytes = 0u64;
-    let mut saw_header = false;
-    let mut reached_ways = false;
-
-    while !reached_ways {
-        let next = {
-            let stream = blob_reader.stream();
-            futures_util::pin_mut!(stream);
-            stream.next().await
-        };
-        let Some(blob) = next else { break };
-        let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        match blob
-            .decode()
-            .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
-        {
-            BlobDecode::OsmHeader(header) => {
-                if saw_header {
-                    return Err(OsmPbfParquetError::InvalidArgument(
-                        "input contains more than one OSM header".to_string(),
-                    ));
-                }
-                saw_header = true;
-                require_type_sorted(&header)?;
-            }
-            BlobDecode::OsmData(block) => {
-                if !saw_header {
-                    return Err(OsmPbfParquetError::InvalidArgument(
-                        "OSM data appeared before its header".to_string(),
-                    ));
-                }
-                for element in block.elements() {
-                    let (coordinate, weight) = match element {
-                        Element::Node(node) => {
-                            input_nodes = input_nodes.saturating_add(1);
-                            let emit = args.profile == GeometryProfile::Complete
-                                || is_tight_base_root_candidate(BaseElementKind::Node, node.tags());
-                            if !emit {
-                                continue;
-                            }
-                            let coordinate = CoordinateE7::from_degrees(node.lon(), node.lat());
-                            let geometry_bytes = usize::from(coordinate.is_some()) * 21;
-                            (
-                                coordinate,
-                                estimated_inline_node_bytes(&node, geometry_bytes),
-                            )
-                        }
-                        Element::DenseNode(node) => {
-                            input_nodes = input_nodes.saturating_add(1);
-                            let emit = args.profile == GeometryProfile::Complete
-                                || is_tight_base_root_candidate(BaseElementKind::Node, node.tags());
-                            if !emit {
-                                continue;
-                            }
-                            let coordinate = CoordinateE7::from_degrees(node.lon(), node.lat());
-                            let geometry_bytes = usize::from(coordinate.is_some()) * 21;
-                            (
-                                coordinate,
-                                estimated_inline_dense_node_bytes(&node, geometry_bytes),
-                            )
-                        }
-                        Element::Way(_) | Element::Relation(_) => {
-                            reached_ways = true;
-                            break;
-                        }
-                    };
-                    emitted_nodes = emitted_nodes.saturating_add(1);
-                    emitted_weight = emitted_weight.saturating_add(weight as u64);
-                    if let Some(coordinate) = coordinate
-                        && let Some(key) = hilbert_key_in_domain(coordinate, domain)
-                    {
-                        histogram.record(key, weight as u64);
-                    }
-                }
-            }
-            BlobDecode::Unknown(kind) => {
-                return Err(OsmPbfParquetError::UnknownBlobType(kind.to_string()));
-            }
-        }
-        logical_bytes = blob_reader
-            .byte_offset()
-            .map_or(logical_bytes, |offset| offset.0);
-    }
-    if !saw_header {
-        return Err(OsmPbfParquetError::InvalidArgument(
-            "input ended without an OSM header".to_string(),
-        ));
-    }
-    let cuts = DensityWeightedCuts::from_histogram(&histogram, args.spatial_buckets as u32)
-        .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
-    Ok(SpatialDensityPlan {
-        cuts,
-        elapsed_micros: started.elapsed().as_micros() as u64,
-        logical_bytes,
-        input_nodes,
-        emitted_nodes,
-        emitted_weight,
-    })
-}
-
 struct GeometryBlockState<'a> {
     phase: &'a mut Phase,
     node_store: &'a mut dyn NodeLocationStore,
@@ -725,51 +502,9 @@ struct GeometryBlockState<'a> {
     started: Instant,
 }
 
-struct SpatialOutputWriter {
-    layout: SpatialLayout,
-    buffers: Vec<BoundedSpatialBuffer<OwnedInlineRow>>,
-    writer_options: Vec<InlineGeometryOptions>,
-    output_target: InlineGeometryOutputTarget,
-    active_writers: Vec<Option<ActiveSpatialWriter>>,
-    next_file_numbers: Vec<u64>,
-    writer_limit: usize,
-    buffered_rows: usize,
-    buffered_bytes: usize,
-    max_buffer_rows: usize,
-    max_buffer_bytes: usize,
-    access_clock: u64,
-    stats: SpatialLayoutStats,
-    telemetry: SpatialWriterTelemetry,
-}
-
-struct ActiveSpatialWriter {
-    writer: InlineGeometryWriter,
-    last_used: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SpatialWriterTelemetry {
-    peak_buffered_rows: usize,
-    peak_buffered_bytes: usize,
-    flushes: u64,
-    capacity_flushes: u64,
-    oversized_rows: u64,
-    peak_active_writers: usize,
-    writer_opens: u64,
-    writer_reuses: u64,
-    writer_evictions: u64,
-    output_files: u64,
-    peak_arrow_pending_bytes: usize,
-    peak_parquet_memory_bytes: usize,
-    peak_encoded_row_group_bytes: usize,
-    overflow_rows: u64,
-    overflow_bytes: u64,
-}
-
 enum GeometryOutputWriter {
     Sidecar(Box<GeometrySidecarWriter>),
     Inline(Box<InlineGeometryWriter>),
-    Spatial(Box<SpatialOutputWriter>),
 }
 
 impl GeometryOutputWriter {
@@ -777,369 +512,15 @@ impl GeometryOutputWriter {
         match self {
             Self::Sidecar(writer) => writer.cycle().await,
             Self::Inline(writer) => writer.cycle().await,
-            // Spatial rows are flushed only when their explicit bounded
-            // buffers fill; an input-block boundary does not imply a sort
-            // boundary.
-            Self::Spatial(_) => Ok(()),
         }
-    }
-
-    async fn finish(&mut self, stats: &mut GeometryRunStats) -> OsmPbfParquetResult<()> {
-        match self {
-            Self::Sidecar(writer) => writer.finish().await,
-            Self::Inline(writer) => writer.finish().await,
-            Self::Spatial(writer) => {
-                writer.finish().await?;
-                writer.record_run_stats(stats);
-                Ok(())
-            }
-        }
-    }
-}
-
-impl SpatialOutputWriter {
-    fn new(
-        args: &GeometryArgs,
-        partition: OSMType,
-        domain: Crs84BoundsE7,
-        weighted_cuts: Option<DensityWeightedCuts>,
-        output_target: InlineGeometryOutputTarget,
-    ) -> OsmPbfParquetResult<Self> {
-        // Extract-sized features should stay in ordinary lanes, while global
-        // completions get their own file. The thresholds are deliberately
-        // wider than Maine and can be revisited with the planet trace.
-        let policy = OverflowPolicy::new(60 * 10_000_000, 30 * 10_000_000)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
-        let layout = weighted_cuts
-            .map_or_else(
-                || SpatialLayout::with_domain(args.spatial_buckets as u32, domain, policy),
-                |cuts| SpatialLayout::with_cuts(domain, policy, cuts),
-            )
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
-        let lane_count = args.spatial_buckets + 1;
-        let total_buffer_bytes =
-            args.spatial_buffer_mb
-                .checked_mul(BYTES_IN_MB)
-                .ok_or_else(|| {
-                    OsmPbfParquetError::InvalidArgument(
-                        "spatial_buffer_mb is too large for this platform".to_string(),
-                    )
-                })?;
-        let max_rows = NonZeroUsize::new(usize::MAX).expect("constant is nonzero");
-        let max_bytes = NonZeroUsize::new(total_buffer_bytes).expect("validated nonzero");
-        let make_options = |file_stem: String| InlineGeometryOptions {
-            output: args.output.clone(),
-            partition: partition.clone(),
-            compression: args.compression,
-            target_record_batch_bytes: args.record_batch_target_mb * BYTES_IN_MB,
-            target_file_bytes: args.file_target_mb * BYTES_IN_MB,
-            max_row_group_rows: args.max_row_group_count,
-            flush_row_group_after_batch: true,
-            object_store_buffer_bytes: 10 * BYTES_IN_MB,
-            object_store_max_concurrency: 2,
-            file_stem,
-        };
-        let buffers = (0..lane_count)
-            .map(|_| BoundedSpatialBuffer::new(max_rows, max_bytes))
-            .collect();
-        let mut writer_options = (0..args.spatial_buckets)
-            .map(|bucket| make_options(format!("{}_b{bucket:03}", partition.as_str())))
-            .collect::<Vec<_>>();
-        writer_options.push(make_options(format!("{}_overflow", partition.as_str())));
-        Ok(Self {
-            stats: SpatialLayoutStats::for_layout(&layout),
-            layout,
-            buffers,
-            writer_options,
-            output_target,
-            active_writers: (0..lane_count).map(|_| None).collect(),
-            next_file_numbers: vec![0; lane_count],
-            writer_limit: args.spatial_active_writers,
-            buffered_rows: 0,
-            buffered_bytes: 0,
-            max_buffer_rows: usize::MAX,
-            max_buffer_bytes: total_buffer_bytes,
-            access_clock: 0,
-            telemetry: SpatialWriterTelemetry::default(),
-        })
-    }
-
-    async fn add(&mut self, row: OwnedInlineRow) -> OsmPbfParquetResult<()> {
-        let placement = match row.bounds_e7() {
-            Some(bounds) => {
-                let bounds = Crs84BoundsE7::new(bounds.xmin, bounds.ymin, bounds.xmax, bounds.ymax)
-                    .ok_or_else(|| {
-                        OsmPbfParquetError::InvalidArgument(format!(
-                            "inline row {} has invalid E7 bounds",
-                            row.id()
-                        ))
-                    })?;
-                self.layout.place_bounds(row.id(), bounds)
-            }
-            None => self.layout.place_missing(row.id()),
-        };
-        let approximate_bytes = conservative_spatial_row_bytes(&row);
-        self.stats
-            .record(placement, row.estimated_bytes() as u64)
-            .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
-        let lane = match placement.lane {
-            SpatialLane::Bucket(bucket) => bucket as usize,
-            SpatialLane::Overflow(_) => {
-                self.telemetry.overflow_rows = self.telemetry.overflow_rows.saturating_add(1);
-                self.telemetry.overflow_bytes = self
-                    .telemetry
-                    .overflow_bytes
-                    .saturating_add(approximate_bytes as u64);
-                self.buffers.len() - 1
-            }
-        };
-        if approximate_bytes > self.max_buffer_bytes || 1 > self.max_buffer_rows {
-            self.telemetry.oversized_rows = self.telemetry.oversized_rows.saturating_add(1);
-            self.write_rows(
-                lane,
-                vec![crate::spatial_layout::BufferedSpatialRow {
-                    placement,
-                    approximate_bytes,
-                    value: row,
-                }],
-            )
-            .await?;
-            return Ok(());
-        }
-        while self.buffered_bytes.saturating_add(approximate_bytes) > self.max_buffer_bytes
-            || self.buffered_rows == self.max_buffer_rows
-        {
-            let victim = self.largest_nonempty_buffer().ok_or_else(|| {
-                OsmPbfParquetError::InvalidArgument(
-                    "spatial buffer could not free capacity for an admissible row".to_string(),
-                )
-            })?;
-            self.telemetry.capacity_flushes = self.telemetry.capacity_flushes.saturating_add(1);
-            self.flush_lane(victim).await?;
-        }
-        self.buffers[lane]
-            .try_push(placement, approximate_bytes, row)
-            .map_err(|_| {
-                OsmPbfParquetError::InvalidArgument(
-                    "spatial lane rejected a row admitted by global accounting".to_string(),
-                )
-            })?;
-        self.buffered_rows += 1;
-        self.buffered_bytes += approximate_bytes;
-        self.telemetry.peak_buffered_rows =
-            self.telemetry.peak_buffered_rows.max(self.buffered_rows);
-        self.telemetry.peak_buffered_bytes =
-            self.telemetry.peak_buffered_bytes.max(self.buffered_bytes);
-        Ok(())
-    }
-
-    fn largest_nonempty_buffer(&self) -> Option<usize> {
-        self.buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, buffer)| !buffer.is_empty())
-            .max_by_key(|(index, buffer)| {
-                (
-                    buffer.approximate_bytes(),
-                    buffer.len(),
-                    std::cmp::Reverse(*index),
-                )
-            })
-            .map(|(index, _)| index)
-    }
-
-    async fn flush_lane(&mut self, lane: usize) -> OsmPbfParquetResult<()> {
-        let rows = self.buffers[lane].take_sorted();
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let bytes = rows.iter().fold(0usize, |total, row| {
-            total.saturating_add(row.approximate_bytes)
-        });
-        self.buffered_rows = self.buffered_rows.saturating_sub(rows.len());
-        self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
-        self.write_rows(lane, rows).await
-    }
-
-    async fn write_rows(
-        &mut self,
-        lane: usize,
-        rows: Vec<crate::spatial_layout::BufferedSpatialRow<OwnedInlineRow>>,
-    ) -> OsmPbfParquetResult<()> {
-        self.ensure_writer(lane).await?;
-        for row in rows {
-            let pending_bytes = {
-                let active = self.active_writers[lane]
-                    .as_mut()
-                    .expect("ensure_writer opens the requested lane");
-                active.writer.add_owned(row.value)?;
-                active.writer.pending_approximate_bytes()
-            };
-            self.telemetry.peak_arrow_pending_bytes =
-                self.telemetry.peak_arrow_pending_bytes.max(pending_bytes);
-            self.active_writers[lane]
-                .as_mut()
-                .expect("requested writer remains active")
-                .writer
-                .cycle()
-                .await?;
-            self.record_active_writer_peaks(lane);
-        }
-        self.active_writers[lane]
-            .as_mut()
-            .expect("requested writer remains active")
-            .writer
-            .flush()
-            .await?;
-        self.record_active_writer_peaks(lane);
-        self.telemetry.flushes = self.telemetry.flushes.saturating_add(1);
-        Ok(())
-    }
-
-    fn record_active_writer_peaks(&mut self, lane: usize) {
-        let active = self.active_writers[lane]
-            .as_ref()
-            .expect("requested writer remains active");
-        self.telemetry.peak_parquet_memory_bytes = self
-            .telemetry
-            .peak_parquet_memory_bytes
-            .max(active.writer.peak_parquet_memory_bytes());
-        self.telemetry.peak_encoded_row_group_bytes = self
-            .telemetry
-            .peak_encoded_row_group_bytes
-            .max(active.writer.peak_in_progress_parquet_bytes());
-    }
-
-    async fn ensure_writer(&mut self, lane: usize) -> OsmPbfParquetResult<()> {
-        self.access_clock = self.access_clock.saturating_add(1);
-        if let Some(active) = self.active_writers[lane].as_mut() {
-            active.last_used = self.access_clock;
-            self.telemetry.writer_reuses = self.telemetry.writer_reuses.saturating_add(1);
-            return Ok(());
-        }
-        if self.active_writer_count() >= self.writer_limit {
-            let victim = self
-                .active_writers
-                .iter()
-                .enumerate()
-                .filter_map(|(index, active)| {
-                    active.as_ref().map(|active| (active.last_used, index))
-                })
-                .min()
-                .map(|(_, index)| index)
-                .expect("a full nonzero writer pool has an eviction victim");
-            self.close_writer(victim).await?;
-            self.telemetry.writer_evictions = self.telemetry.writer_evictions.saturating_add(1);
-        }
-        let writer = InlineGeometryWriter::with_output_target_at(
-            self.writer_options[lane].clone(),
-            self.output_target.clone(),
-            self.next_file_numbers[lane],
-        )?;
-        self.active_writers[lane] = Some(ActiveSpatialWriter {
-            writer,
-            last_used: self.access_clock,
-        });
-        self.telemetry.writer_opens = self.telemetry.writer_opens.saturating_add(1);
-        self.telemetry.peak_active_writers = self
-            .telemetry
-            .peak_active_writers
-            .max(self.active_writer_count());
-        Ok(())
-    }
-
-    async fn close_writer(&mut self, lane: usize) -> OsmPbfParquetResult<()> {
-        let Some(mut active) = self.active_writers[lane].take() else {
-            return Ok(());
-        };
-        active.writer.finish().await?;
-        let next = active.writer.next_file_number();
-        self.telemetry.output_files = self
-            .telemetry
-            .output_files
-            .saturating_add(next.saturating_sub(self.next_file_numbers[lane]));
-        self.next_file_numbers[lane] = next;
-        Ok(())
     }
 
     async fn finish(&mut self) -> OsmPbfParquetResult<()> {
-        for index in 0..self.buffers.len() {
-            self.flush_lane(index).await?;
+        match self {
+            Self::Sidecar(writer) => writer.finish().await,
+            Self::Inline(writer) => writer.finish().await,
         }
-        for index in 0..self.active_writers.len() {
-            self.close_writer(index).await?;
-        }
-        Ok(())
     }
-
-    fn active_writer_count(&self) -> usize {
-        self.active_writers
-            .iter()
-            .filter(|writer| writer.is_some())
-            .count()
-    }
-
-    fn record_run_stats(&self, stats: &mut GeometryRunStats) {
-        stats.spatial_buffer_peak_rows = stats
-            .spatial_buffer_peak_rows
-            .max(self.telemetry.peak_buffered_rows as u64);
-        stats.spatial_buffer_peak_bytes = stats
-            .spatial_buffer_peak_bytes
-            .max(self.telemetry.peak_buffered_bytes as u64);
-        stats.spatial_buffer_flushes = stats
-            .spatial_buffer_flushes
-            .saturating_add(self.telemetry.flushes);
-        stats.spatial_buffer_capacity_flushes = stats
-            .spatial_buffer_capacity_flushes
-            .saturating_add(self.telemetry.capacity_flushes);
-        stats.spatial_buffer_oversized_rows = stats
-            .spatial_buffer_oversized_rows
-            .saturating_add(self.telemetry.oversized_rows);
-        stats.spatial_writer_peak_active = stats
-            .spatial_writer_peak_active
-            .max(self.telemetry.peak_active_writers as u64);
-        stats.spatial_writer_opens = stats
-            .spatial_writer_opens
-            .saturating_add(self.telemetry.writer_opens);
-        stats.spatial_writer_reuses = stats
-            .spatial_writer_reuses
-            .saturating_add(self.telemetry.writer_reuses);
-        stats.spatial_writer_evictions = stats
-            .spatial_writer_evictions
-            .saturating_add(self.telemetry.writer_evictions);
-        stats.spatial_writer_files = stats
-            .spatial_writer_files
-            .saturating_add(self.telemetry.output_files);
-        stats.spatial_writer_peak_arrow_pending_bytes = stats
-            .spatial_writer_peak_arrow_pending_bytes
-            .max(self.telemetry.peak_arrow_pending_bytes as u64);
-        stats.spatial_writer_peak_parquet_bytes = stats
-            .spatial_writer_peak_parquet_bytes
-            .max(self.telemetry.peak_parquet_memory_bytes as u64);
-        stats.spatial_writer_peak_encoded_row_group_bytes = stats
-            .spatial_writer_peak_encoded_row_group_bytes
-            .max(self.telemetry.peak_encoded_row_group_bytes as u64);
-        let multipart_baseline = self.writer_options.first().map_or(0, |options| {
-            options
-                .estimated_multipart_buffer_bytes()
-                .saturating_mul(self.writer_limit)
-        });
-        stats.spatial_writer_estimated_multipart_buffer_bytes = stats
-            .spatial_writer_estimated_multipart_buffer_bytes
-            .max(multipart_baseline as u64);
-        stats.spatial_overflow_rows = stats
-            .spatial_overflow_rows
-            .saturating_add(self.telemetry.overflow_rows);
-        stats.spatial_overflow_bytes = stats
-            .spatial_overflow_bytes
-            .saturating_add(self.telemetry.overflow_bytes);
-    }
-}
-
-fn conservative_spatial_row_bytes(row: &OwnedInlineRow) -> usize {
-    row.estimated_bytes().saturating_add(std::mem::size_of::<
-        crate::spatial_layout::BufferedSpatialRow<OwnedInlineRow>,
-    >())
 }
 
 /// Build valid GeoParquet geometry output without materializing way refs in a
@@ -1147,14 +528,6 @@ fn conservative_spatial_row_bytes(row: &OwnedInlineRow) -> usize {
 /// already in memory; sidecar remains the narrow comparison/reference layout.
 pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<GeometryRunStats> {
     args.validate()?;
-    if args.output_layout == GeometryOutputLayout::InlineSpatial
-        && args.spatial_active_writers < args.spatial_buckets
-    {
-        warn!(
-            "experimental spatial writer pool has {} active slots for {} immutable output lanes; interleaved input can finalize many files below the {} MiB target",
-            args.spatial_active_writers, args.spatial_buckets, args.file_target_mb
-        );
-    }
     let started = Instant::now();
     if !args.dependency_report_only && !args.node_index_report_only {
         ensure_output_empty(&args.output).await?;
@@ -1165,44 +538,15 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         args.input_buffer_size_mb.saturating_mul(BYTES_IN_MB),
     )
     .await?;
-    let spatial_domain = if args.output_layout == GeometryOutputLayout::InlineSpatial {
-        Some(read_spatial_domain(&input).await?)
-    } else {
-        None
-    };
     if args.node_index_report_only {
         return node_index_report(&args, &input, started).await;
     }
-    let spatial_density_plan = if args.output_layout == GeometryOutputLayout::InlineSpatial
-        && args.spatial_cut_strategy == SpatialCutStrategy::NodeDensity
-    {
-        Some(
-            prescan_node_density(
-                &args,
-                &input,
-                spatial_domain.expect("spatial output read its header domain"),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
     let base_prescan = if args.profile == GeometryProfile::OvertureBase {
         Some(prescan_base_relations(&input, args.experimental_relation_topology).await?)
     } else {
         None
     };
     let mut stats = GeometryRunStats::default();
-    if let Some(plan) = spatial_density_plan.as_ref() {
-        stats.spatial_density_prescan_micros = plan.elapsed_micros;
-        stats.spatial_density_prescan_logical_bytes = plan.logical_bytes;
-        stats.spatial_density_prescan_nodes = plan.input_nodes;
-        stats.spatial_density_prescan_emitted_nodes = plan.emitted_nodes;
-        stats.spatial_density_prescan_weight = plan.emitted_weight;
-        stats.spatial_density_histogram_saturated = plan.cuts.histogram_counters_saturated();
-        stats.spatial_density_effective_buckets = plan.cuts.effective_nonempty_buckets() as u64;
-        stats.spatial_density_fell_back_to_equal_ranges = plan.cuts.fell_back_to_equal_ranges();
-    }
     if let Some(prescan) = base_prescan.as_ref() {
         record_base_prescan_stats(&mut stats, prescan);
     }
@@ -1254,11 +598,6 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         object_store_buffer_bytes: 10 * BYTES_IN_MB,
         object_store_max_concurrency: 8,
     };
-    // All spatial lane writers share one parsed object-store client and prefix.
-    // Reopening a logical lane must not rebuild an S3 client on every eviction.
-    let spatial_output_target = (args.output_layout == GeometryOutputLayout::InlineSpatial)
-        .then(|| InlineGeometryOutputTarget::from_output(&args.output))
-        .transpose()?;
     let mut node_writer = Some(match args.output_layout {
         GeometryOutputLayout::Sidecar => GeometryOutputWriter::Sidecar(Box::new(
             GeometrySidecarWriter::new(common_options(GeometryPartition::Node))?,
@@ -1266,18 +605,6 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         GeometryOutputLayout::InlineId => GeometryOutputWriter::Inline(Box::new(
             InlineGeometryWriter::new(inline_options(OSMType::Node))?,
         )),
-        GeometryOutputLayout::InlineSpatial => {
-            GeometryOutputWriter::Spatial(Box::new(SpatialOutputWriter::new(
-                &args,
-                OSMType::Node,
-                spatial_domain.expect("spatial output read its header domain"),
-                spatial_density_plan.as_ref().map(|plan| plan.cuts.clone()),
-                spatial_output_target
-                    .as_ref()
-                    .expect("spatial output creates a shared target")
-                    .clone(),
-            )?))
-        }
     });
     let mut way_writer = match args.output_layout {
         GeometryOutputLayout::Sidecar => GeometryOutputWriter::Sidecar(Box::new(
@@ -1286,18 +613,6 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         GeometryOutputLayout::InlineId => GeometryOutputWriter::Inline(Box::new(
             InlineGeometryWriter::new(inline_options(OSMType::Way))?,
         )),
-        GeometryOutputLayout::InlineSpatial => {
-            GeometryOutputWriter::Spatial(Box::new(SpatialOutputWriter::new(
-                &args,
-                OSMType::Way,
-                spatial_domain.expect("spatial output read its header domain"),
-                spatial_density_plan.as_ref().map(|plan| plan.cuts.clone()),
-                spatial_output_target
-                    .as_ref()
-                    .expect("spatial output creates a shared target")
-                    .clone(),
-            )?))
-        }
     };
     // Relation-member lines are an observable reference artifact only in
     // sidecar mode. Inline mode keeps them solely in the bounded local store.
@@ -1319,18 +634,6 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                     .map(Box::new)
                     .map(GeometryOutputWriter::Inline)
             }
-            GeometryOutputLayout::InlineSpatial => SpatialOutputWriter::new(
-                &args,
-                OSMType::Relation,
-                spatial_domain.expect("spatial output read its header domain"),
-                spatial_density_plan.as_ref().map(|plan| plan.cuts.clone()),
-                spatial_output_target
-                    .as_ref()
-                    .expect("spatial output creates a shared target")
-                    .clone(),
-            )
-            .map(Box::new)
-            .map(GeometryOutputWriter::Spatial),
         })
         .transpose()?;
 
@@ -1393,9 +696,9 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     }
 
     if let Some(mut writer) = node_writer.take() {
-        writer.finish(&mut stats).await?;
+        writer.finish().await?;
     }
-    way_writer.finish(&mut stats).await?;
+    way_writer.finish().await?;
     if let Some(writer) = relation_way_writer.as_mut() {
         writer.finish().await?;
     }
@@ -1440,7 +743,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
             args.get_worker_threads(),
         )
         .await?;
-        writer.finish(&mut stats).await?;
+        writer.finish().await?;
         stats.relation_phase_micros = relation_started.elapsed().as_micros() as u64;
     }
 
@@ -1557,15 +860,6 @@ async fn write_relation_geometries(
                         relation,
                         built.geometry,
                     )?)?;
-                }
-                GeometryOutputWriter::Spatial(writer) => {
-                    let relation = &relations[relation_index];
-                    writer
-                        .add(OwnedInlineRow::from_selected_relation(
-                            relation,
-                            built.geometry,
-                        )?)
-                        .await?;
                 }
             }
             if relation_index % 4096 == 4095 {
@@ -1886,62 +1180,6 @@ async fn node_index_report(
     Ok(stats)
 }
 
-async fn read_spatial_domain(input: &GeometryInput) -> OsmPbfParquetResult<Crs84BoundsE7> {
-    let reader = input.reader().await?;
-    let mut blob_reader = AsyncBlobReader::new(reader);
-    let stream = blob_reader.stream();
-    futures_util::pin_mut!(stream);
-    let blob = stream
-        .next()
-        .await
-        .ok_or_else(|| {
-            OsmPbfParquetError::InvalidArgument(
-                "inline spatial output requires a non-empty PBF".to_string(),
-            )
-        })?
-        .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-    let header = match blob
-        .decode()
-        .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
-    {
-        BlobDecode::OsmHeader(header) => header,
-        _ => {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "inline spatial output requires an OSM header as the first PBF blob".to_string(),
-            ));
-        }
-    };
-    require_type_sorted(&header)?;
-    let bbox = header.bbox().ok_or_else(|| {
-        OsmPbfParquetError::InvalidArgument(
-            "inline spatial output requires extract bounds in the PBF header".to_string(),
-        )
-    })?;
-    let south = bbox.top.min(bbox.bottom);
-    let north = bbox.top.max(bbox.bottom);
-    let west_south = CoordinateE7::from_degrees(bbox.left, south).ok_or_else(|| {
-        OsmPbfParquetError::InvalidArgument(
-            "PBF header contains invalid west/south spatial bounds".to_string(),
-        )
-    })?;
-    let east_north = CoordinateE7::from_degrees(bbox.right, north).ok_or_else(|| {
-        OsmPbfParquetError::InvalidArgument(
-            "PBF header contains invalid east/north spatial bounds".to_string(),
-        )
-    })?;
-    Crs84BoundsE7::new(
-        west_south.longitude_e7(),
-        west_south.latitude_e7(),
-        east_north.longitude_e7(),
-        east_north.latitude_e7(),
-    )
-    .ok_or_else(|| {
-        OsmPbfParquetError::InvalidArgument(
-            "PBF header contains an invalid or zero-area spatial domain".to_string(),
-        )
-    })
-}
-
 fn require_type_sorted(header: &osmpbf::HeaderBlock) -> OsmPbfParquetResult<()> {
     let sorted = header
         .required_features()
@@ -2075,11 +1313,6 @@ async fn process_geometry_block(
                         GeometryOutputWriter::Inline(writer) => {
                             writer.add_node(&node, wkb.as_ref().map(<[u8; 21]>::as_slice))?
                         }
-                        GeometryOutputWriter::Spatial(writer) => {
-                            writer
-                                .add(OwnedInlineRow::from_node(&node, wkb.map(Vec::from))?)
-                                .await?;
-                        }
                     }
                 }
             }
@@ -2099,11 +1332,6 @@ async fn process_geometry_block(
                         GeometryOutputWriter::Inline(writer) => {
                             writer.add_dense_node(&node, wkb.as_ref().map(<[u8; 21]>::as_slice))?
                         }
-                        GeometryOutputWriter::Spatial(writer) => {
-                            writer
-                                .add(OwnedInlineRow::from_dense_node(&node, wkb.map(Vec::from))?)
-                                .await?;
-                        }
                     }
                 }
             }
@@ -2121,7 +1349,7 @@ async fn process_geometry_block(
                         .freeze()
                         .map_err(|error| OsmPbfParquetError::InvalidArgument(error.to_string()))?;
                     if let Some(mut writer) = node_writer.take() {
-                        writer.finish(stats).await?;
+                        writer.finish().await?;
                     }
                     stats.node_phase_micros = started.elapsed().as_micros() as u64;
                     let index_stats = node_store.stats();
@@ -2203,11 +1431,6 @@ async fn process_geometry_block(
                                 GeometryOutputWriter::Inline(writer) => {
                                     writer.add_way(&way, Some(&geometry.wkb))?;
                                 }
-                                GeometryOutputWriter::Spatial(writer) => {
-                                    writer
-                                        .add(OwnedInlineRow::from_way(&way, Some(geometry.wkb))?)
-                                        .await?;
-                                }
                             }
                         }
                         None => {
@@ -2218,9 +1441,6 @@ async fn process_geometry_block(
                                 }
                                 GeometryOutputWriter::Inline(writer) => {
                                     writer.add_way(&way, None)?;
-                                }
-                                GeometryOutputWriter::Spatial(writer) => {
-                                    writer.add(OwnedInlineRow::from_way(&way, None)?).await?;
                                 }
                             }
                         }
@@ -2347,21 +1567,7 @@ fn validate_scheme(path: &str) -> OsmPbfParquetResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use crate::geometry::CoordinateE7;
-    use crate::inline_geometry::{InlineGeometryOutputTarget, OwnedInlineMetadata, OwnedInlineRow};
-    use crate::osm_arrow::OSMType;
-    use crate::spatial_layout::{
-        BoundedSpatialBuffer, BufferedSpatialRow, Crs84BoundsE7, OverflowPolicy, SpatialLane,
-        SpatialLayout,
-    };
-    use clap::Parser;
-
-    use super::{
-        GeometryArgs, SpatialOutputWriter, conservative_spatial_row_bytes, take_sorted_dependency,
-    };
+    use super::take_sorted_dependency;
 
     #[test]
     fn sorted_dependency_cursor_is_a_linear_merge() {
@@ -2374,197 +1580,5 @@ mod tests {
 
         assert_eq!(matches, [false, true, false, true, false]);
         assert_eq!(cursor, required.len());
-    }
-
-    #[test]
-    fn global_capacity_victim_is_largest_then_rows_then_lowest_lane() {
-        let layout = SpatialLayout::new(3, OverflowPolicy::allow_all()).unwrap();
-        let max_rows = NonZeroUsize::new(100).unwrap();
-        let max_bytes = NonZeroUsize::new(1000).unwrap();
-        let mut buffers = (0..3)
-            .map(|_| BoundedSpatialBuffer::new(max_rows, max_bytes))
-            .collect::<Vec<_>>();
-        let point = CoordinateE7::from_e7(0, 0).unwrap();
-        buffers[0]
-            .try_push(layout.place_point(1, point), 100, ())
-            .unwrap();
-        buffers[1]
-            .try_push(layout.place_point(2, point), 60, ())
-            .unwrap();
-        buffers[1]
-            .try_push(layout.place_point(3, point), 40, ())
-            .unwrap();
-        buffers[2]
-            .try_push(layout.place_point(4, point), 99, ())
-            .unwrap();
-
-        let victim = buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, buffer)| !buffer.is_empty())
-            .max_by_key(|(index, buffer)| {
-                (
-                    buffer.approximate_bytes(),
-                    buffer.len(),
-                    std::cmp::Reverse(*index),
-                )
-            })
-            .map(|(index, _)| index);
-        assert_eq!(victim, Some(1));
-
-        buffers[1].take_sorted();
-        buffers[1]
-            .try_push(layout.place_point(5, point), 100, ())
-            .unwrap();
-        assert_eq!(
-            buffers
-                .iter()
-                .enumerate()
-                .max_by_key(|(index, buffer)| {
-                    (
-                        buffer.approximate_bytes(),
-                        buffer.len(),
-                        std::cmp::Reverse(*index),
-                    )
-                })
-                .map(|(index, _)| index),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn spatial_retained_weight_includes_owned_and_buffer_wrapper_headroom() {
-        let coordinate = CoordinateE7::from_e7(0, 0).unwrap();
-        let row = OwnedInlineRow::from_parts(
-            1,
-            OSMType::Node,
-            Vec::new(),
-            Some(0.0),
-            Some(0.0),
-            Vec::new(),
-            Vec::new(),
-            OwnedInlineMetadata::default(),
-            Some(crate::geometry::encode_coordinate_point_wkb(coordinate).to_vec()),
-        )
-        .unwrap();
-        assert_eq!(row.estimated_bytes(), 213);
-        assert!(conservative_spatial_row_bytes(&row) >= 213 + std::mem::size_of_val(&row));
-    }
-
-    #[test]
-    fn wrapped_extract_domain_is_accepted_by_density_keying() {
-        let domain = Crs84BoundsE7::new(1_700_000_000, -100, -1_700_000_000, 100).unwrap();
-        let layout = SpatialLayout::with_domain(4, domain, OverflowPolicy::allow_all()).unwrap();
-        assert!(
-            !layout
-                .place_point(1, CoordinateE7::from_e7(1_800_000_000, 0).unwrap())
-                .lane
-                .is_overflow()
-        );
-    }
-
-    #[test]
-    fn writer_pool_reopens_same_lane_after_intervening_eviction_without_overwrite() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let unique = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos();
-                let output = std::env::temp_dir().join(format!(
-                    "osm-pbf-parquet-spatial-reopen-{}-{unique}",
-                    std::process::id()
-                ));
-                let output_string = output.to_string_lossy().into_owned();
-                let args = GeometryArgs::try_parse_from([
-                    "osm-pbf-geometry",
-                    "--input",
-                    "unused.osm.pbf",
-                    "--output",
-                    output_string.as_str(),
-                    "--output-layout",
-                    "inline-spatial",
-                    "--spatial-buckets",
-                    "2",
-                    "--spatial-active-writers",
-                    "1",
-                    "--spatial-buffer-mb",
-                    "1",
-                ])
-                .unwrap();
-                let domain =
-                    Crs84BoundsE7::new(-1_800_000_000, -900_000_000, 1_800_000_000, 900_000_000)
-                        .unwrap();
-                let target = InlineGeometryOutputTarget::from_output(&output_string).unwrap();
-                let mut writer =
-                    SpatialOutputWriter::new(&args, OSMType::Node, domain, None, target).unwrap();
-
-                let candidate_coordinates = [
-                    (-1_700_000_000, -800_000_000),
-                    (-1_700_000_000, 800_000_000),
-                    (0, 0),
-                    (1_700_000_000, -800_000_000),
-                    (1_700_000_000, 800_000_000),
-                ];
-                let placements = [0_u32, 1].map(|wanted| {
-                    candidate_coordinates
-                        .iter()
-                        .find_map(|&(lon, lat)| {
-                            let coordinate = CoordinateE7::from_e7(lon, lat).unwrap();
-                            let placement =
-                                writer.layout.place_point(i64::from(wanted), coordinate);
-                            (placement.lane == SpatialLane::Bucket(wanted))
-                                .then_some((coordinate, placement))
-                        })
-                        .expect("global two-bucket layout has a candidate in each lane")
-                });
-                let make_row =
-                    |id: i64,
-                     coordinate: CoordinateE7,
-                     placement: crate::spatial_layout::SpatialPlacement| {
-                        let row = OwnedInlineRow::from_parts(
-                            id,
-                            OSMType::Node,
-                            Vec::new(),
-                            Some(coordinate.latitude_e7() as f64 / 10_000_000.0),
-                            Some(coordinate.longitude_e7() as f64 / 10_000_000.0),
-                            Vec::new(),
-                            Vec::new(),
-                            OwnedInlineMetadata::default(),
-                            Some(crate::geometry::encode_coordinate_point_wkb(coordinate).to_vec()),
-                        )
-                        .unwrap();
-                        BufferedSpatialRow {
-                            placement,
-                            approximate_bytes: conservative_spatial_row_bytes(&row),
-                            value: row,
-                        }
-                    };
-
-                writer
-                    .write_rows(0, vec![make_row(10, placements[0].0, placements[0].1)])
-                    .await
-                    .unwrap();
-                writer
-                    .write_rows(1, vec![make_row(20, placements[1].0, placements[1].1)])
-                    .await
-                    .unwrap();
-                writer
-                    .write_rows(0, vec![make_row(30, placements[0].0, placements[0].1)])
-                    .await
-                    .unwrap();
-                writer.finish().await.unwrap();
-
-                assert_eq!(writer.telemetry.writer_opens, 3);
-                assert_eq!(writer.telemetry.writer_evictions, 2);
-                assert_eq!(writer.telemetry.output_files, 3);
-                let partition = output.join("type=node");
-                assert!(partition.join("node_b000_0000.zstd.parquet").is_file());
-                assert!(partition.join("node_b000_0001.zstd.parquet").is_file());
-                assert!(partition.join("node_b001_0000.zstd.parquet").is_file());
-                std::fs::remove_dir_all(&output).unwrap();
-            });
     }
 }

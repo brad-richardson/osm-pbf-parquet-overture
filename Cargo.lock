@@ -1689,7 +1689,6 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
- "arrow-select",
  "bytes",
  "clap 4.6.5",
  "criterion 0.8.2",

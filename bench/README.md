@@ -35,19 +35,14 @@ experiment; it intentionally filters public rows and adds
 against the complete reference output.
 
 The Rust wrapper also accepts
-`RUST_GEOMETRY_OUTPUT_LAYOUT=sidecar|inline-id|inline-spatial`. Inline layouts
-preserve the raw twelve OSM columns and append
-GeoParquet WKB plus a physical bbox covering. The bounded spatial variant is
-an explicit layout experiment configured with
-`RUST_GEOMETRY_SPATIAL_BUCKETS`, `RUST_GEOMETRY_SPATIAL_BUFFER_MB`,
-`RUST_GEOMETRY_SPATIAL_CUT_STRATEGY`, `RUST_GEOMETRY_SPATIAL_DENSITY_BINS`, and
-`RUST_GEOMETRY_SPATIAL_ACTIVE_WRITERS`. Direct immutable-object streaming
-currently requires ordinary buckets no greater than active writers; the
-documented Poland experiment uses four density-weighted buckets and four
-writers. The rejected 64-bucket/four-writer Maine canary created 792 tiny
-files. Spatial layout is not the default. `geometry/evaluate_inline_layouts.py` compares two inline
-roots, including full-row fingerprints, exact keyed WKB/bboxes, Parquet
-layout, metadata pruning, and timed bbox scans.
+`RUST_GEOMETRY_OUTPUT_LAYOUT=sidecar|inline-id`. Inline layout preserves the
+raw twelve OSM columns and appends GeoParquet WKB plus a physical bbox
+covering, in input ID order.
+
+A third layout, `inline-spatial`, routed rows into bounded Hilbert lanes to
+make bbox scans cheaper. It was measured (see `geometry/README.md`) and then
+removed: read-optimized output is not what this tool is for. The recorded
+result was roughly 2.1-2.4x faster warm bbox queries for 88% slower writes.
 
 For a full-planet node-index experiment without writing the much larger Point
 sidecar, set `RUST_GEOMETRY_NODE_BACKEND=mmap-rank`,

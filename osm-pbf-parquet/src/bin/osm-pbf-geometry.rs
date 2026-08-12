@@ -3,8 +3,7 @@ use env_logger::{Builder, Env};
 
 use osm_pbf_parquet::OsmPbfParquetResult;
 use osm_pbf_parquet::geometry_pipeline::{
-    GeometryArgs, GeometryOutputLayout, GeometryProfile, NodeBackend, SpatialCutStrategy,
-    geometry_sidecar_driver,
+    GeometryArgs, GeometryOutputLayout, GeometryProfile, NodeBackend, geometry_sidecar_driver,
 };
 
 fn main() -> OsmPbfParquetResult<()> {
@@ -49,21 +48,6 @@ fn main() -> OsmPbfParquetResult<()> {
                 stats.excluded_subarea_members,
                 stats.relation_prescan_start_offset,
                 stats.relation_prescan_bytes,
-            ));
-        }
-        if telemetry_args.spatial_cut_strategy == SpatialCutStrategy::NodeDensity {
-            phases.push(format!(
-                "    {{\"name\": \"spatial_node_density_prescan\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"logical_pbf_bytes_consumed\": {}, \"underlying_prefetch_bytes\": null, \"input_nodes\": {}, \"profile_emitted_nodes\": {}, \"estimated_inline_weight\": {}, \"histogram_bins\": {}, \"histogram_counters_saturated\": {}, \"requested_buckets\": {}, \"effective_nonempty_buckets\": {}, \"fell_back_to_equal_ranges\": {}}}}}",
-                stats.spatial_density_prescan_micros as f64 / 1_000_000.0,
-                stats.spatial_density_prescan_logical_bytes,
-                stats.spatial_density_prescan_nodes,
-                stats.spatial_density_prescan_emitted_nodes,
-                stats.spatial_density_prescan_weight,
-                telemetry_args.spatial_density_bins,
-                stats.spatial_density_histogram_saturated,
-                telemetry_args.spatial_buckets,
-                stats.spatial_density_effective_buckets,
-                stats.spatial_density_fell_back_to_equal_ranges,
             ));
         }
         if !telemetry_args.dependency_report_only {
@@ -146,35 +130,6 @@ fn main() -> OsmPbfParquetResult<()> {
                 }
             }
         }
-        if telemetry_args.output_layout == GeometryOutputLayout::InlineSpatial
-            && !telemetry_args.dependency_report_only
-            && !telemetry_args.node_index_report_only
-        {
-            phases.push(format!(
-                "    {{\"name\": \"bounded_spatial_layout_write\", \"measurement\": \"included_in_type_write_phases\", \"wall_s\": null, \"counters\": {{\"buffer_budget_bytes\": {}, \"peak_buffered_rows\": {}, \"peak_approximate_retained_bytes\": {}, \"flushes\": {}, \"capacity_flushes\": {}, \"oversized_rows\": {}, \"writer_limit\": {}, \"ordinary_lane_eviction_risk\": {}, \"peak_active_writers\": {}, \"writer_opens\": {}, \"writer_reuses\": {}, \"writer_evictions\": {}, \"output_files\": {}, \"peak_arrow_pending_logical_bytes\": {}, \"peak_parquet_encoder_bytes\": {}, \"peak_encoded_row_group_bytes\": {}, \"multipart_part_bytes\": {}, \"multipart_concurrency_per_writer\": {}, \"estimated_multipart_buffer_bytes\": {}, \"overflow_rows\": {}, \"overflow_approximate_retained_bytes\": {}}}}}",
-                telemetry_args.spatial_buffer_mb.saturating_mul(1024 * 1024),
-                stats.spatial_buffer_peak_rows,
-                stats.spatial_buffer_peak_bytes,
-                stats.spatial_buffer_flushes,
-                stats.spatial_buffer_capacity_flushes,
-                stats.spatial_buffer_oversized_rows,
-                telemetry_args.spatial_active_writers,
-                telemetry_args.spatial_active_writers < telemetry_args.spatial_buckets,
-                stats.spatial_writer_peak_active,
-                stats.spatial_writer_opens,
-                stats.spatial_writer_reuses,
-                stats.spatial_writer_evictions,
-                stats.spatial_writer_files,
-                stats.spatial_writer_peak_arrow_pending_bytes,
-                stats.spatial_writer_peak_parquet_bytes,
-                stats.spatial_writer_peak_encoded_row_group_bytes,
-                10 * 1024 * 1024,
-                2,
-                stats.spatial_writer_estimated_multipart_buffer_bytes,
-                stats.spatial_overflow_rows,
-                stats.spatial_overflow_bytes,
-            ));
-        }
         let node_backend = match telemetry_args.node_backend {
             NodeBackend::Sparse => "sparse",
             NodeBackend::MmapRank => "mmap-rank",
@@ -200,11 +155,6 @@ fn main() -> OsmPbfParquetResult<()> {
                 "  \"tool\": \"rust-geometry\",\n",
                 "  \"profile\": \"{}\",\n",
                 "  \"output_layout\": \"{}\",\n",
-                "  \"spatial_buckets\": {},\n",
-                "  \"spatial_buffer_mb\": {},\n",
-                "  \"spatial_cut_strategy\": \"{}\",\n",
-                "  \"spatial_density_bins\": {},\n",
-                "  \"spatial_active_writers\": {},\n",
                 "  \"geometry_rules\": \"{}\",\n",
                 "  \"dependency_report_only\": {},\n",
                 "  \"node_index_report_only\": {},\n",
@@ -229,16 +179,7 @@ fn main() -> OsmPbfParquetResult<()> {
             match telemetry_args.output_layout {
                 GeometryOutputLayout::Sidecar => "sidecar",
                 GeometryOutputLayout::InlineId => "inline-id",
-                GeometryOutputLayout::InlineSpatial => "inline-spatial",
             },
-            telemetry_args.spatial_buckets,
-            telemetry_args.spatial_buffer_mb,
-            match telemetry_args.spatial_cut_strategy {
-                SpatialCutStrategy::Equal => "equal",
-                SpatialCutStrategy::NodeDensity => "node-density",
-            },
-            telemetry_args.spatial_density_bins,
-            telemetry_args.spatial_active_writers,
             geometry_rules,
             telemetry_args.dependency_report_only,
             telemetry_args.node_index_report_only,

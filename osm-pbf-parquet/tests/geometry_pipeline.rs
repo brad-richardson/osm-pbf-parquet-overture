@@ -6,9 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use arrow_array::{Array, BinaryArray, Int64Array, ListArray, RecordBatch, UInt32Array};
-use arrow_select::concat::concat_batches;
-use arrow_select::take::take;
+use arrow_array::{Array, BinaryArray, Int64Array, ListArray};
 use osm_pbf_parquet::node_location::NodeLocationStore;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -56,36 +54,6 @@ fn run_inline(input: &Path, output: &Path, layout: &str) -> std::process::ExitSt
         .arg("1")
         .status()
         .expect("failed to run inline geometry binary")
-}
-
-fn run_density_inline(input: &Path, output: &Path, telemetry: &Path) -> std::process::ExitStatus {
-    if telemetry.exists() {
-        std::fs::remove_file(telemetry).expect("failed to clear spatial telemetry");
-    }
-    Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
-        .arg("--input")
-        .arg(input)
-        .arg("--output")
-        .arg(output)
-        .arg("--output-layout")
-        .arg("inline-spatial")
-        .arg("--spatial-cut-strategy")
-        .arg("node-density")
-        .arg("--spatial-density-bins")
-        .arg("16")
-        .arg("--spatial-buckets")
-        .arg("4")
-        .arg("--spatial-active-writers")
-        .arg("4")
-        .arg("--spatial-buffer-mb")
-        .arg("1")
-        .arg("--worker-threads")
-        .arg("2")
-        .arg("--node-memory-mb")
-        .arg("1")
-        .env("BENCH_PHASES_JSON", telemetry)
-        .status()
-        .expect("failed to run density-weighted inline geometry binary")
 }
 
 fn run_relation_topology(
@@ -207,66 +175,6 @@ fn rows(output: &Path, partition: &str) -> Vec<(i64, Option<Vec<u8>>)> {
     rows
 }
 
-fn all_columns_sorted_by_id(output: &Path, partition: &str) -> RecordBatch {
-    let directory = output.join(format!("type={partition}"));
-    let mut paths = std::fs::read_dir(&directory)
-        .unwrap_or_else(|error| panic!("missing {}: {error}", directory.display()))
-        .map(|entry| entry.expect("failed to read output entry").path())
-        .collect::<Vec<_>>();
-    paths.sort();
-    let mut batches = Vec::new();
-    for path in paths {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(
-            File::open(path).expect("failed to open inline parquet"),
-        )
-        .expect("failed to inspect inline parquet")
-        .build()
-        .expect("failed to build inline parquet reader");
-        batches.extend(reader.map(|batch| batch.expect("failed to read inline batch")));
-    }
-    let schema = batches
-        .first()
-        .expect("inline partition must contain a batch")
-        .schema();
-    let combined = concat_batches(&schema, &batches).expect("failed to concatenate inline rows");
-    let ids = combined
-        .column_by_name("id")
-        .expect("missing id")
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("id must be int64");
-    let mut order = (0..combined.num_rows()).collect::<Vec<_>>();
-    order.sort_by_key(|&row| ids.value(row));
-    let indices = UInt32Array::from_iter_values(
-        order
-            .into_iter()
-            .map(|row| u32::try_from(row).expect("test partition fits u32")),
-    );
-    let columns = combined
-        .columns()
-        .iter()
-        .map(|column| take(column.as_ref(), &indices, None).expect("failed to reorder inline rows"))
-        .collect();
-    RecordBatch::try_new(schema, columns).expect("failed to build canonical inline batch")
-}
-
-fn assert_all_inline_columns_equal(expected: &Path, actual: &Path, partition: &str) {
-    let expected = all_columns_sorted_by_id(expected, partition);
-    let actual = all_columns_sorted_by_id(actual, partition);
-    assert_eq!(actual.schema(), expected.schema());
-    assert_eq!(actual.num_rows(), expected.num_rows());
-    for (index, (actual_column, expected_column)) in
-        actual.columns().iter().zip(expected.columns()).enumerate()
-    {
-        assert!(
-            actual_column.as_ref() == expected_column.as_ref(),
-            "column {} ({}) differs",
-            index,
-            actual.schema().field(index).name()
-        );
-    }
-}
-
 fn wkb_type(wkb: &[u8]) -> u32 {
     assert_eq!(wkb.first(), Some(&1), "expected little-endian WKB");
     u32::from_le_bytes(wkb[1..5].try_into().expect("missing WKB type"))
@@ -350,97 +258,6 @@ fn inline_id_preserves_raw_rows_and_exact_sidecar_geometry() {
             "bbox",
         ]
     );
-}
-
-#[test]
-fn inline_spatial_preserves_exact_geometry_across_hilbert_lanes() {
-    let input = common::write_geometry_pbf("geometry-inline-spatial-input");
-    let inline_id = output_dir("geometry-inline-spatial-id");
-    let spatial = output_dir("geometry-inline-spatial-output");
-    assert!(run_inline(&input, &inline_id, "inline-id").success());
-    assert!(run_inline(&input, &spatial, "inline-spatial").success());
-
-    for partition in ["node", "way"] {
-        let mut expected = rows(&inline_id, partition);
-        let mut actual = rows(&spatial, partition);
-        expected.sort_by_key(|row| row.0);
-        actual.sort_by_key(|row| row.0);
-        assert_eq!(actual, expected);
-        assert_all_inline_columns_equal(&inline_id, &spatial, partition);
-        let filenames = std::fs::read_dir(spatial.join(format!("type={partition}")))
-            .expect("missing spatial partition")
-            .map(|entry| {
-                entry
-                    .expect("failed to read spatial entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            filenames
-                .iter()
-                .all(|name| name.contains("_b") || name.contains("_overflow"))
-        );
-    }
-}
-
-#[test]
-fn density_weighted_multiplexed_spatial_output_preserves_exact_inline_rows() {
-    let input = common::write_geometry_pbf("geometry-inline-density-input");
-    let inline_id = output_dir("geometry-inline-density-id");
-    let first = output_dir("geometry-inline-density-first");
-    let second = output_dir("geometry-inline-density-second");
-    let first_telemetry = output_dir("geometry-inline-density-first.json");
-    let second_telemetry = output_dir("geometry-inline-density-second.json");
-    assert!(run_inline(&input, &inline_id, "inline-id").success());
-    assert!(run_density_inline(&input, &first, &first_telemetry).success());
-    assert!(run_density_inline(&input, &second, &second_telemetry).success());
-
-    for partition in ["node", "way"] {
-        let mut expected = rows(&inline_id, partition);
-        let mut actual = rows(&first, partition);
-        expected.sort_by_key(|row| row.0);
-        actual.sort_by_key(|row| row.0);
-        assert_eq!(actual, expected);
-        assert_all_inline_columns_equal(&inline_id, &first, partition);
-
-        let first_names = partition_file_names(&first, partition);
-        let second_names = partition_file_names(&second, partition);
-        assert_eq!(first_names, second_names);
-    }
-    let telemetry = std::fs::read_to_string(&first_telemetry)
-        .expect("missing density-weighted spatial telemetry");
-    assert!(telemetry.contains("\"spatial_cut_strategy\": \"node-density\""));
-    assert!(telemetry.contains("\"spatial_node_density_prescan\""));
-    assert!(telemetry.contains("\"bounded_spatial_layout_write\""));
-    assert!(telemetry.contains("\"writer_limit\": 4"));
-    assert!(telemetry.contains("\"ordinary_lane_eviction_risk\": false"));
-    assert!(telemetry.contains("\"peak_active_writers\": 4"));
-    assert!(telemetry.contains("\"peak_parquet_encoder_bytes\":"));
-    assert!(telemetry.contains("\"peak_encoded_row_group_bytes\":"));
-    assert!(telemetry.contains("\"estimated_multipart_buffer_bytes\":"));
-    assert!(telemetry.contains("\"underlying_prefetch_bytes\": null"));
-    assert!(
-        std::fs::read_to_string(&second_telemetry)
-            .unwrap()
-            .contains("\"peak_active_writers\": 4")
-    );
-}
-
-fn partition_file_names(output: &Path, partition: &str) -> Vec<String> {
-    let mut names = std::fs::read_dir(output.join(format!("type={partition}")))
-        .expect("missing spatial partition")
-        .map(|entry| {
-            entry
-                .expect("failed to read spatial entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>();
-    names.sort();
-    names
 }
 
 #[test]
