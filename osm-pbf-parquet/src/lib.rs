@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub mod error;
+pub mod geo_wkb;
 pub mod geometry;
 mod geometry_input;
 pub mod geometry_pipeline;
