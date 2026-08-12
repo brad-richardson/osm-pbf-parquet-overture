@@ -114,6 +114,14 @@ pub struct GeometryArgs {
     #[arg(long)]
     pub worker_threads: Option<usize>,
 
+    /// Blobs decoded concurrently ahead of the ordered element loop. Decode
+    /// is decompression plus protobuf parsing and does not touch the node
+    /// index, so it parallelizes while element processing stays strictly
+    /// ordered. Each blob in flight holds one decompressed block, so this
+    /// trades memory for throughput. 1 decodes inline.
+    #[arg(long, default_value_t = 4)]
+    pub decode_concurrency: usize,
+
     /// Input object-store read buffer size.
     #[arg(long, default_value_t = 16)]
     pub input_buffer_size_mb: usize,
@@ -269,9 +277,10 @@ impl GeometryArgs {
             || self.record_batch_target_mb == 0
             || self.file_target_mb == 0
             || self.max_row_group_count == Some(0)
+            || self.decode_concurrency == 0
         {
             return Err(OsmPbfParquetError::InvalidArgument(
-                "worker, buffer, batch, file, and row-group limits must be greater than zero"
+                "worker, decode, buffer, batch, file, and row-group limits must be greater than zero"
                     .to_string(),
             ));
         }
@@ -437,6 +446,10 @@ pub struct GeometryRunStats {
     pub node_phase_micros: u64,
     pub way_phase_micros: u64,
     pub relation_phase_micros: u64,
+    /// Wall time inside `Blob::decode`: decompression plus protobuf parsing.
+    pub blob_decode_micros: u64,
+    /// Wall time turning decoded blocks into indexed coordinates and rows.
+    pub block_process_micros: u64,
     pub total_micros: u64,
     node_index_cleanup: Option<NodeIndexCleanup>,
     relation_store_cleanup: Option<RelationStoreCleanup>,
@@ -523,6 +536,31 @@ impl GeometryOutputWriter {
     }
 }
 
+/// A decoded blob that owns its contents.
+///
+/// `BlobDecode` borrows its blob for the `Unknown` variant alone, which is
+/// what stops a decoded block from leaving the thread that produced it.
+/// Copying that one string frees the rest to be decoded off the ordered path.
+enum OwnedBlobDecode {
+    Header(Box<osmpbf::HeaderBlock>),
+    Data(PrimitiveBlock),
+    Unknown(String),
+}
+
+/// Decompress and parse one blob, reporting the CPU time it took.
+fn decode_owned_blob(blob: osmpbf::Blob) -> OsmPbfParquetResult<(OwnedBlobDecode, u64)> {
+    let started = Instant::now();
+    let decoded = match blob
+        .decode()
+        .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
+    {
+        BlobDecode::OsmHeader(header) => OwnedBlobDecode::Header(header),
+        BlobDecode::OsmData(block) => OwnedBlobDecode::Data(block),
+        BlobDecode::Unknown(kind) => OwnedBlobDecode::Unknown(kind.to_string()),
+    };
+    Ok((decoded, started.elapsed().as_micros() as u64))
+}
+
 /// Build valid GeoParquet geometry output without materializing way refs in a
 /// query engine. Inline layouts attach geometry to the raw row while it is
 /// already in memory; sidecar remains the narrow comparison/reference layout.
@@ -559,7 +597,16 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
 
     let reader = input.reader().await?;
     let mut blob_reader = AsyncBlobReader::new(reader);
-    let stream = blob_reader.stream();
+    let blob_stream = blob_reader.stream();
+    // `buffered` keeps results in blob order while allowing `decode_concurrency`
+    // decodes to run at once, so element processing still sees the exact input
+    // sequence that Sort.Type_then_ID promises.
+    let stream = blob_stream
+        .map(|blob| async move {
+            let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
+            tokio::task::spawn_blocking(move || decode_owned_blob(blob)).await?
+        })
+        .buffered(args.decode_concurrency);
     futures_util::pin_mut!(stream);
 
     let mut node_store = create_node_store(&args)?;
@@ -642,14 +689,13 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     let mut relation_dependency_cursor = 0usize;
     let mut last_way_id = None;
 
-    while let Some(blob) = stream.next().await {
-        let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
+    while let Some(decoded) = stream.next().await {
+        let (decoded, decode_micros) = decoded?;
         stats.blobs += 1;
-        match blob
-            .decode()
-            .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
-        {
-            BlobDecode::OsmHeader(header) => {
+        stats.blob_decode_micros += decode_micros;
+        let process_started = Instant::now();
+        match decoded {
+            OwnedBlobDecode::Header(header) => {
                 if saw_header {
                     return Err(OsmPbfParquetError::InvalidArgument(
                         "input contains more than one OSM header".to_string(),
@@ -658,7 +704,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                 saw_header = true;
                 require_type_sorted(&header)?;
             }
-            BlobDecode::OsmData(block) => {
+            OwnedBlobDecode::Data(block) => {
                 if !saw_header {
                     return Err(OsmPbfParquetError::InvalidArgument(
                         "OSM data appeared before its header".to_string(),
@@ -686,13 +732,15 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                 .await?;
                 if reached_relations {
                     stats.stopped_at_relations = true;
+                    stats.block_process_micros += process_started.elapsed().as_micros() as u64;
                     break;
                 }
             }
-            BlobDecode::Unknown(kind) => {
-                return Err(OsmPbfParquetError::UnknownBlobType(kind.to_string()));
+            OwnedBlobDecode::Unknown(kind) => {
+                return Err(OsmPbfParquetError::UnknownBlobType(kind));
             }
         }
+        stats.block_process_micros += process_started.elapsed().as_micros() as u64;
     }
 
     if let Some(mut writer) = node_writer.take() {
