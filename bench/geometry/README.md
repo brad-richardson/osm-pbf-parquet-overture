@@ -1521,3 +1521,118 @@ its own: `osm_nodes_to_connectors.py` consumes raw OSM **nodes** to derive
 connectors from nodes shared between ways, so the node table is a published
 product, not an intermediate. Its way predicate is `ALLOWED_HIGHWAY_TAG_VALUES`
 (25 values) union any `railway` union `route=ferry`, linestrings only.
+
+## Relation roots are the planet completion blocker (2026-08-12)
+
+**First, a scoping correction.** The killed planet run ran with
+`relation_topology: false`, so it retained nothing and produced no relation
+geometry. Its 4.5 h projection, 8.94M faults, and 31.3 GiB peak RSS are all
+**nodes + ways only**. That peak RSS is mostly resident pages of the mmapped
+node index -- mapped file pages count toward RSS -- which is expected and
+evictable. Relations did not contribute to any of it.
+
+So relation geometry has never been attempted at planet scale, and it is not
+optional: boundary and multipolygon relations are how divisions are built and
+how land/water polygons that exist only as multipolygons are produced.
+
+**Where the memory is.** `--relation-topology` switches the prescan from
+`dependencies_only` to `SelectedRelations` (`geometry_pipeline.rs:640`), which
+retains a `Vec<SelectedRelation>`: id, info, `tags: Vec<(String,String)>`, the
+complete raw member list, `way_members`, and counters. About 1.6 KB per root
+once heap strings are counted. At the planet's 6,642,575 selected roots that is
+**~10.5 GB nominal, 12-16 GB realistic RSS** after Vec growth slack and
+fragmentation across ~10^8 small allocations.
+
+**Why it is worse than the number suggests.** It is *anonymous* memory, so the
+kernel cannot reclaim it; under pressure it evicts node-index pages instead, or
+OOM-kills. The 82 GiB index does not fit in 64 GB and survives entirely on
+cached pages, so retained roots directly shrink the cache that the way phase
+depends on. And the roots are populated by the prescan, which runs first, and
+not read until the relation phase, which runs last -- peak residency coincides
+exactly with the phases that most need cache, holding data nothing will touch
+for another hour.
+
+Not the problem: member way linework is already fully on disk in
+`RelationWayStore`, mmapped and shared across topology workers. Only root
+metadata stayed in RAM.
+
+**The fix is a re-scan, not a spool.** `BasePrescan.start_offset` already
+records a proven blob boundary for the relation tail and `GeometryInput` is
+reopenable and seekable, so the relation phase can re-open there and stream the
+tail again. Resident memory drops to one block; no scratch, no new on-disk
+format. The trap: `OwnedInlineRow::from_relation` and `from_selected_relation`
+are **not** equivalent -- for a relation with no user one yields `Some("")` and
+the other `None`, and roles differ -- so roots must be rebuilt through
+`consider`/`from_selected_relation` or the inline `user` column changes.
+
+Free win already applied: `required_way_ids` held ~512 MB with ~254 MB pure
+slack, because `dedup()` moves the length but never the capacity.
+
+**Status: unmeasured.** Mechanism, code path, and per-root byte estimate are
+known; nobody has run planet relations. 12-16 GB may well be absorbed fine.
+
+**Prerequisite before touching this path.**
+`relation_topology_output_bytes_do_not_depend_on_workers`
+(`tests/geometry_pipeline.rs`) runs a 2-relation, 4-way fixture against
+`RELATION_TOPOLOGY_CHUNK_RELATIONS = 256`. One chunk, and the
+`relation_index % 4096` rotation never fires. It passes against an
+implementation that reverses chunk order, drops every chunk after the first, or
+never rotates a file. It is the only guard on the relation path and it cannot
+currently fail. Fix it -- chunk size as a flag, a >=10,000-root fixture, and
+non-vacuity assertions on file and chunk counts -- before changing anything
+here. This is the fourth test in this project found to pass against a
+deliberately broken implementation.
+
+## Writer pipeline plus per-way encode: way phase -81% (2026-08-12)
+
+Two changes measured together on Poland, same 6G cgroup harness.
+
+**Writer pipeline.** `AsyncArrowWriter::write` is async in name only: parquet
+59.1 runs Arrow leaf encoding, page assembly, statistics, and zstd compression
+synchronously inside it, then awaits only to push serialized bytes. All of that
+sat on the single ordered driver future. Each finished batch now goes to a
+blocking task with the writer *moved* into it, exactly one encode in flight.
+Depth one is load-bearing: rotation is decided from `bytes_written() +
+in_progress_size()` after a batch lands, so a second concurrent batch could
+have its rotation decided before an earlier one was written, moving file
+boundaries.
+
+**Per-way encode.** The fan-out unit moved from one ref to one way, so WKB
+serialization, the polygonal tag scan, the i128 winding shoelace, and the
+bounds pass came off the driver too. Previously each block alternated between a
+parallel phase stalled on faults with cores idle and a sequential phase CPU-busy
+with the drive idle; fusing them lets encode CPU cover the stalls.
+
+| config | wall | CPU | faults | node | way |
+|---|---:|---:|---:|---:|---:|
+| baseline (start of day) | 912.9s | 368s | 3,498,030 | 172.6s | 739.9s |
+| parallel resolve only | 347.0s | 402s | 3,292,738 | -- | 189.4s |
+| final, sequential | 783.9s | 370s | 3,991,156 | 106.2s | 677.2s |
+| **final, parallel** | **258.8s** | 426s | 4,868,038 | 120.9s | **137.5s** |
+| final, parallel, uncapped | 198.7s | 359s | 287,968 | 105.6s | 92.6s |
+
+**Way phase -81.4%, wall -71.6%.**
+
+Three things worth carrying forward:
+
+**Fault count and stall time have fully decoupled.** The winning configuration
+takes **39% more** major faults than the baseline it beats by 72% of wall.
+Combined with the earlier `par+pf` result -- fewest faults of any config, 2.2x
+slower than the best -- fault count is now demonstrated twice to be the wrong
+objective. Tune on time.
+
+**The node-phase gain is mostly the writer, and will not transfer to planet.**
+Sequential node phase fell 172.6s -> 106.2s (-38.5%) with per-way encode
+inactive, so that is the writer pipeline plus the shard fsync removal. Poland
+runs Complete, where all 340.5M nodes are written; the planet runs
+`overture-base`, where nearly every node is filtered and the writer is idle.
+Only the fsync removal transfers.
+
+**Parallel resolve should default on.** Uncapped, with the index resident and
+287,968 faults, the way phase is still 92.6s against 244.5s sequential. That is
+CPU parallelism from per-way encode, not fault overlap, so it pays in both
+regimes. (The sequential uncapped figure predates the writer pipeline, so it
+mixes two changes; direction is unambiguous, split is not.)
+
+**Still serial.** CPU 426s against a 258.8s wall is 1.65 cores of ~20. The
+ordered driver remains the shape of the problem.
