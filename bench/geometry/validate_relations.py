@@ -796,6 +796,7 @@ def compare_relations(
     con: duckdb.DuckDBPyConnection,
     max_examples: int,
     reference_superset: bool,
+    tolerance: float,
 ) -> dict[str, Any]:
     duplicate_candidate = scalar(
         con, "SELECT count(*) - count(DISTINCT id) FROM candidate_relation"
@@ -929,6 +930,31 @@ def compare_relations(
                   AND TRY(ST_Equals(candidate_geometry, reference_geometry))
                       IS DISTINCT FROM true
             ) AS topology_mismatch,
+            -- Mutual eps-containment is exactly "Hausdorff distance <= eps":
+            -- no point of either geometry lies further than eps from the
+            -- other. At eps = 0 ST_Buffer is a no-op and this degenerates to
+            -- the strict test above, so the default changes nothing.
+            count(*) FILTER (
+                WHERE candidate_geometry IS NOT NULL
+                  AND reference_geometry IS NOT NULL
+                  AND candidate_type = reference_type
+                  AND candidate_type IN ('POLYGON', 'MULTIPOLYGON')
+                  AND TRY(ST_Equals(candidate_geometry, reference_geometry))
+                      IS DISTINCT FROM true
+                  AND COALESCE(
+                          TRY(
+                              ST_Covers(
+                                  ST_Buffer(candidate_geometry, ?),
+                                  reference_geometry
+                              )
+                              AND ST_Covers(
+                                  ST_Buffer(reference_geometry, ?),
+                                  candidate_geometry
+                              )
+                          ),
+                          false
+                      ) IS DISTINCT FROM true
+            ) AS tolerance_mismatch,
             count(*) FILTER (
                 WHERE candidate_geometry IS NOT NULL
                   AND reference_geometry IS NOT NULL
@@ -942,7 +968,7 @@ def compare_relations(
                       IS DISTINCT FROM TRY(ST_AsWKB(ST_Normalize(reference_geometry)))
             ) AS normalized_wkb_mismatch
         FROM comparison_relation
-    """).fetchone()
+    """, [tolerance, tolerance]).fetchone()
     names = [description[0] for description in con.description]
     metrics = dict(zip(names, aggregate))
     metrics.update(
@@ -1337,11 +1363,25 @@ def main() -> None:
             "reference-only rows (for filtered candidate profiles)"
         ),
     )
+    parser.add_argument(
+        "--geometry-tolerance",
+        type=float,
+        default=0.0,
+        metavar="DEGREES",
+        help=(
+            "accept geometries whose Hausdorff distance is at most this many "
+            "degrees instead of requiring ST_Equals; 0 (the default) keeps the "
+            "strict contract. 1e-7 is the E7 grid Overture publishes on, so a "
+            "difference below it is not representable in the output"
+        ),
+    )
     parser.add_argument("--json", type=Path, help="machine-readable report path")
     args = parser.parse_args()
 
     if args.threads <= 0:
         parser.error("--threads must be greater than zero")
+    if args.geometry_tolerance < 0:
+        parser.error("--geometry-tolerance must not be negative")
     if args.max_examples < 0:
         parser.error("--max-examples must be non-negative")
     if args.max_rows <= 0:
@@ -1437,7 +1477,10 @@ def main() -> None:
                             f"{sorted(declared)} != actual {sorted(actual_set)}"
                         )
                 comparison = compare_relations(
-                    con, args.max_examples, args.reference_superset
+                    con,
+                    args.max_examples,
+                    args.reference_superset,
+                    args.geometry_tolerance,
                 )
         except Exception as error:
             setup_errors.append(f"comparison failed safely: {error}")
@@ -1461,7 +1504,6 @@ def main() -> None:
         "invalid_candidate",
         "invalid_reference",
         "validity_mismatch",
-        "topology_mismatch",
         "duplicate_candidate",
         "duplicate_reference",
         "null_id_candidate",
@@ -1477,6 +1519,10 @@ def main() -> None:
     }
     if not args.reference_superset:
         gate_metrics.add("missing_candidate")
+    # A tolerance of zero makes tolerance_mismatch identical to
+    # topology_mismatch, so gating the former is the strict contract; a
+    # positive tolerance accepts differences no larger than that distance.
+    gate_metrics.add("tolerance_mismatch" if args.geometry_tolerance else "topology_mismatch")
     failures = [*setup_errors, *metadata_errors]
     for metric, value in comparison["metrics"].items():
         if metric in gate_metrics and value not in (0, None):
@@ -1484,6 +1530,11 @@ def main() -> None:
 
     report = {
         "status": "match" if not failures else "mismatch",
+        "geometry_equality": (
+            "st_equals"
+            if not args.geometry_tolerance
+            else f"hausdorff<={args.geometry_tolerance:g}deg"
+        ),
         "validator": {
             "python_version": platform.python_version(),
             "duckdb_version": duckdb.__version__,
