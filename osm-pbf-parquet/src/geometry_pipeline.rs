@@ -532,6 +532,22 @@ struct BasePrescan {
     elapsed_micros: u64,
 }
 
+/// One block's way, prepared off the ordered loop.
+///
+/// `emit_relation_input` is decided in an ordered pre-pass because it advances a
+/// monotone cursor; everything else here is a pure function of the way and the
+/// frozen index, so it is computed in parallel.
+struct PreparedWay {
+    refs_start: usize,
+    refs_len: usize,
+    emit_root: bool,
+    emit_relation_input: bool,
+    missing: u64,
+    /// Resolved points, retained only when the relation path still needs them.
+    points: Vec<CoordinateE7>,
+    root_geometry: Option<EncodedWayGeometry>,
+}
+
 struct GeometryBlockState<'a> {
     phase: &'a mut Phase,
     prefetch_way_refs: bool,
@@ -541,6 +557,8 @@ struct GeometryBlockState<'a> {
     resolve_refs: &'a mut Vec<i64>,
     /// Coordinates for `resolve_refs`, index for index.
     resolved: &'a mut Vec<Option<CoordinateE7>>,
+    /// One entry per way in the block, in element order.
+    prepared_ways: &'a mut Vec<PreparedWay>,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<GeometryOutputWriter>,
     way_writer: &'a mut GeometryOutputWriter,
@@ -727,6 +745,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     let mut prefetch_buffer: Vec<i64> = Vec::new();
     let mut resolve_refs: Vec<i64> = Vec::new();
     let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
+    let mut prepared_ways: Vec<PreparedWay> = Vec::new();
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -758,6 +777,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                         parallel_way_resolve: args.parallel_way_resolve,
                         resolve_refs: &mut resolve_refs,
                         resolved: &mut resolved,
+                        prepared_ways: &mut prepared_ways,
                         node_store: node_store.as_mut(),
                         node_writer: &mut node_writer,
                         way_writer: &mut way_writer,
@@ -1358,6 +1378,7 @@ async fn process_geometry_block(
         parallel_way_resolve,
         resolve_refs,
         resolved,
+        prepared_ways,
         node_store,
         node_writer,
         way_writer,
@@ -1401,9 +1422,32 @@ async fn process_geometry_block(
     let block_was_resolved = parallel_way_resolve && *phase == Phase::Ways;
     if block_was_resolved {
         resolve_refs.clear();
+        prepared_ways.clear();
+        // Ordered pre-pass. `take_sorted_dependency` walks a monotone cursor
+        // over the sorted required-way list, so it cannot run in parallel or out
+        // of order; it is cheap, and doing it here lets the expensive work below
+        // know whether a way's resolved points must survive root encoding.
         for element in block.elements() {
             if let Element::Way(way) = element {
+                let start = resolve_refs.len();
                 resolve_refs.extend(way.refs());
+                let emit_relation_input = relation_dependencies.is_some_and(|dependencies| {
+                    take_sorted_dependency(
+                        &dependencies.required_way_ids,
+                        relation_dependency_cursor,
+                        way.id(),
+                    )
+                });
+                prepared_ways.push(PreparedWay {
+                    refs_start: start,
+                    refs_len: resolve_refs.len() - start,
+                    emit_root: profile == GeometryProfile::Complete
+                        || is_tight_base_root_candidate(BaseElementKind::Way, way.tags()),
+                    emit_relation_input,
+                    missing: 0,
+                    points: Vec::new(),
+                    root_geometry: None,
+                });
             }
         }
         resolved.clear();
@@ -1415,9 +1459,47 @@ async fn process_geometry_block(
             .for_each(|(&node_id, slot)| {
                 *slot = store.get(node_id);
             });
+
+        // Second fan-out, this time one task per way rather than one per ref, so
+        // WKB serialization, the polygonal tag scan, the winding shoelace, and
+        // the bounds pass all come off the ordered loop too. Indexed by
+        // construction, so element order is untouched.
+        let ways: Vec<_> = block
+            .elements()
+            .filter_map(|element| match element {
+                Element::Way(way) => Some(way),
+                _ => None,
+            })
+            .collect();
+        prepared_ways
+            .par_iter_mut()
+            .zip(ways.par_iter())
+            .for_each(|(prepared, way)| {
+                if !prepared.emit_root && !prepared.emit_relation_input {
+                    return;
+                }
+                let slice =
+                    &resolved[prepared.refs_start..prepared.refs_start + prepared.refs_len];
+                prepared.missing = slice.iter().filter(|slot| slot.is_none()).count() as u64;
+                let points = resolve_way_coordinates(slice.iter().copied());
+                // Root encoding consumes the points and may reverse them to
+                // force CCW winding, so only clone when the relation path also
+                // needs an unmutated copy.
+                match (prepared.emit_root, prepared.emit_relation_input) {
+                    (true, true) => {
+                        prepared.root_geometry =
+                            encode_resolved_way_wkb(points.clone(), way.tags());
+                        prepared.points = points;
+                    }
+                    (true, false) => {
+                        prepared.root_geometry = encode_resolved_way_wkb(points, way.tags());
+                    }
+                    (false, _) => prepared.points = points,
+                }
+            });
     }
-    // Offset of the current way's refs within `resolved`. Advances for every
-    // way seen, emitted or not, so it tracks `resolve_refs` exactly.
+    // Ordinal of the current way within `prepared_ways`. Advances for every way
+    // seen, emitted or not, so it stays aligned with element order.
     let mut resolve_cursor = 0usize;
 
     for element in block.elements() {
@@ -1497,38 +1579,56 @@ async fn process_geometry_block(
 
                 stats.ways += 1;
                 stats.input_way_refs += way.refs().len() as u64;
-                let resolve_start = resolve_cursor;
-                resolve_cursor += way.refs().len();
-                let emit_root = profile == GeometryProfile::Complete
-                    || is_tight_base_root_candidate(BaseElementKind::Way, way.tags());
-                let emit_relation_input = relation_dependencies.is_some_and(|dependencies| {
-                    take_sorted_dependency(
-                        &dependencies.required_way_ids,
-                        relation_dependency_cursor,
-                        way.id(),
-                    )
+                // The prepared entry, when the parallel pass ran, already holds
+                // this way's dependency decision, resolved points, and encoded
+                // root geometry. Its ordinal advances for every way so it stays
+                // aligned with element order, filtered ways included.
+                let prepared = block_was_resolved.then(|| {
+                    let index = resolve_cursor;
+                    resolve_cursor += 1;
+                    &mut prepared_ways[index]
                 });
+
+                let (emit_root, emit_relation_input) = match prepared.as_ref() {
+                    Some(prepared) => (prepared.emit_root, prepared.emit_relation_input),
+                    None => (
+                        profile == GeometryProfile::Complete
+                            || is_tight_base_root_candidate(BaseElementKind::Way, way.tags()),
+                        relation_dependencies.is_some_and(|dependencies| {
+                            take_sorted_dependency(
+                                &dependencies.required_way_ids,
+                                relation_dependency_cursor,
+                                way.id(),
+                            )
+                        }),
+                    ),
+                };
                 if !emit_root && !emit_relation_input {
                     stats.filtered_ways += 1;
                     continue;
                 }
 
-                let mut missing = 0u64;
-                let refs = way.refs();
-                stats.way_refs += refs.len() as u64;
-                let points = if block_was_resolved {
-                    let slice = &resolved[resolve_start..resolve_start + refs.len()];
-                    missing = slice.iter().filter(|slot| slot.is_none()).count() as u64;
-                    resolve_way_coordinates(slice.iter().copied())
-                } else {
-                    let coordinates = refs.map(|node_id| {
-                        let coordinate = node_store.get(node_id);
-                        missing += u64::from(coordinate.is_none());
-                        coordinate
-                    });
-                    resolve_way_coordinates(coordinates)
+                stats.way_refs += way.refs().len() as u64;
+                let (points, prepared_root) = match prepared {
+                    Some(prepared) => {
+                        stats.missing_way_refs += prepared.missing;
+                        (
+                            std::mem::take(&mut prepared.points),
+                            Some(prepared.root_geometry.take()),
+                        )
+                    }
+                    None => {
+                        let mut missing = 0u64;
+                        let coordinates = way.refs().map(|node_id| {
+                            let coordinate = node_store.get(node_id);
+                            missing += u64::from(coordinate.is_none());
+                            coordinate
+                        });
+                        let points = resolve_way_coordinates(coordinates);
+                        stats.missing_way_refs += missing;
+                        (points, None)
+                    }
                 };
-                stats.missing_way_refs += missing;
 
                 if emit_relation_input {
                     // The store keeps packed coordinates, not WKB, and inline
@@ -1558,7 +1658,10 @@ async fn process_geometry_block(
                 }
 
                 if emit_root {
-                    let geometry = encode_resolved_way_wkb(points, way.tags());
+                    let geometry = match prepared_root {
+                        Some(geometry) => geometry,
+                        None => encode_resolved_way_wkb(points, way.tags()),
+                    };
                     stats.emitted_ways += 1;
                     match geometry {
                         Some(geometry) => {
