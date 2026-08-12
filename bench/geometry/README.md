@@ -1332,3 +1332,48 @@ run is CPU-bound; here it is 55% and a third of its cost is stall. An
 optimization ranked on Maine is ranked on the wrong workload. The ceiling for
 parallelizing the way phase is 354.5 s down to about 165 s, so roughly 2.1x,
 of which the first 32.6 s is pure stall recovery.
+
+## Planet attempt, killed at 43 minutes (2026-08-12)
+
+Planet `overture-base`, inline ID layout, mmap-rank, `--decode-concurrency 8`,
+index on the root NVMe and output on a separate SSD. Killed deliberately once
+the projection was clear. What it produced is more useful than finishing would
+have been.
+
+| phase | wall | CPU | CPU share | stalled |
+|---|---:|---:|---:|---:|
+| relation tail prescan | 165 s | — | — | — |
+| node phase | 1,012 s | ~1,012 s | ~100% | ~0% |
+| way phase (partial) | 1,408 s | 343 s | **24%** | **76%** |
+
+Totals at kill: 43:04 wall, 1,520 CPU-s, 31.3 GiB peak RSS, **8,938,755 major
+page faults**, 104.7 GB read, 99.2 GB written.
+
+**It completed two stages cleanly.** The relation tail prescan selected
+6,642,575 Base roots over 31,761,276 unique member ways, reproducing the
+overnight session's planet census to the digit — an independent confirmation
+that dependency selection is deterministic across code changes. The node phase
+indexed all 10,779,418,287 coordinates in 16m52s, producing the 82.1 GiB
+index, at ~100% of one core.
+
+**The way phase is where it failed, and the failure is specific.** 76% of its
+wall time is spent not on a CPU. Major faults are 8.94M against Poland's
+401,151 on the same code — 22x — because Poland's 2.6 GB index fits in this
+machine's 62 GB of RAM and the planet's 82.1 GiB does not. Extrapolating from
+the highest way ID written (132,590,320 of roughly 1.4e9), the way phase was
+on track for **about 4.1 hours**, and the run for 4.5.
+
+**This machine is the pathological case, not the deploy target, in two
+independent ways.** The target is 256 GB, where an 82 GiB index is resident
+with room to spare; this box has 62 GB, so it cannot cache the index at all.
+And the target streams output to S3, which never enters the page cache, while
+this run wrote 99.2 GB locally through the same cache it needed for the index.
+The benchmark carries both handicaps at once.
+
+Poland is the "index resident" regime: 439,019,699 ref lookups, 401,151
+faults (0.09%), 91% CPU. Scaling that way phase to the planet's ~1.06e9 ways
+gives **77 minutes single-threaded** — CPU-bound, on one core of twenty.
+
+So the honest reading is not "planet is out of reach" but "planet is out of
+reach on a 62 GB box with a full-node index, and nothing in the pipeline is
+parallel yet."
