@@ -1291,3 +1291,44 @@ JTS noding semantics, which is the dependency this tool exists to remove.
 What is still not claimed: planet scale. Relation assembly keeps selected
 roots in memory after the tail prescan, so it needs a bounded root spool
 before a planet run. That is a scale limit, not a correctness one.
+
+## Poland baseline, and why Maine ranks optimizations wrong (2026-08-12)
+
+Input: `bench/data/poland-bbox.osm.pbf`, a `--strategy simple` bbox extract of
+`14.1,49.0,24.2,54.9`, 3,466,217,929 bytes, 340,508,438 nodes, 44,495,932
+ways, 542,661 relations. Inline ID layout, `complete` profile, zstd 3,
+`--decode-concurrency 8`, 20 cores, warm cache. Both runs produced 16,357 MB
+of output.
+
+| backend | wall | CPU | CPU% | off-CPU | max RSS | node phase | way phase | way share |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sparse | 377.4 s | 442.8 s | 117% | — | 12.42 GiB | 227.8 s | 149.2 s | 39.5% |
+| mmap-rank | 354.5 s | 321.9 s | 91% | 32.6 s | 5.36 GiB | 160.5 s | 193.7 s | **54.6%** |
+
+Three results, none of which Maine shows.
+
+**mmap-rank wins outright at this scale.** It is faster in wall time despite
+being slower in the way phase, because its node phase is 30% faster: a
+sequential append beats an open-addressed hash table that rehashes its way up
+to 12 GiB. It also uses 27% less CPU and 57% less memory. The regional
+recommendation from the overnight session holds, and now holds on wall time
+too, not just RSS.
+
+**The way-phase cost is I/O, and the fault counters prove it.** mmap-rank
+took **401,151 major (I/O) page faults** against sparse's **0**, with 5.2x
+the voluntary context switches (471,350 vs 90,571). The 32.6 seconds of
+off-CPU time is the process blocked on random reads into the mmap'd index.
+That is not work a faster loop can remove; only raising queue depth can, and
+the only way to raise queue depth is concurrent lookups.
+
+**Sparse cannot reach planet.** 12.42 GiB for 340.5M nodes is 39.2 bytes per
+node, which extrapolates to **422 GB** for the planet's 10,779,418,287 nodes
+— well past the 256 GB AWS Batch ceiling this design targets. mmap-rank's
+resident set is bounded by page cache rather than node count. The choice of
+planet backend is now measured rather than argued.
+
+**Maine ranked this wrong.** There the way phase is 33% of wall and the whole
+run is CPU-bound; here it is 55% and a third of its cost is stall. An
+optimization ranked on Maine is ranked on the wrong workload. The ceiling for
+parallelizing the way phase is 354.5 s down to about 165 s, so roughly 2.1x,
+of which the first 32.6 s is pure stall recovery.
