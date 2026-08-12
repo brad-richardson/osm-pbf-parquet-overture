@@ -523,11 +523,20 @@ fn assert_same_bytes(left: &Path, right: &Path, what: &str) {
     }
 }
 
+/// One point in the concurrency matrix. Every knob that can change how work is
+/// scheduled belongs here, because output bytes must not depend on any of them.
+#[derive(Clone, Copy, Debug)]
+struct ConcurrencyConfig {
+    decode_concurrency: usize,
+    worker_threads: usize,
+    parallel_way_resolve: bool,
+}
+
 fn run_with_decode_concurrency(
     input: &Path,
     output: &Path,
     layout: &str,
-    concurrency: usize,
+    config: ConcurrencyConfig,
 ) -> std::process::ExitStatus {
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
         .arg("--input")
@@ -537,7 +546,7 @@ fn run_with_decode_concurrency(
         .arg("--output-layout")
         .arg(layout)
         .arg("--decode-concurrency")
-        .arg(concurrency.to_string())
+        .arg(config.decode_concurrency.to_string())
         // Force batch and file rotation on a fixture small enough to run in a
         // test, so those boundaries are actually covered.
         .arg("--record-batch-target-mb")
@@ -551,7 +560,12 @@ fn run_with_decode_concurrency(
         .arg("--max-row-group-count")
         .arg("50000")
         .arg("--worker-threads")
-        .arg("4")
+        .arg(config.worker_threads.to_string())
+        .args(if config.parallel_way_resolve {
+            ["--parallel-way-resolve"].as_slice()
+        } else {
+            [].as_slice()
+        })
         .arg("--node-memory-mb")
         .arg("64")
         .status()
@@ -561,14 +575,43 @@ fn run_with_decode_concurrency(
 #[test]
 fn output_bytes_do_not_depend_on_concurrency() {
     let input = common::write_large_geometry_pbf("geometry-determinism-input", 12, 40_000);
-    for layout in ["sidecar", "inline-id"] {
-        let serial = output_dir(&format!("geometry-determinism-{layout}-serial"));
-        let parallel = output_dir(&format!("geometry-determinism-{layout}-parallel"));
-        assert!(run_with_decode_concurrency(&input, &serial, layout, 1).success());
-        assert!(run_with_decode_concurrency(&input, &parallel, layout, 8).success());
-        assert_same_bytes(&serial, &parallel, layout);
+    // The strictly sequential point is the reference every other point must
+    // reproduce. The rest vary decode concurrency, the way-phase pool width, and
+    // whether the way fan-out runs at all -- the last of which had no coverage
+    // here at all, despite being the most intricate concurrency in the tree.
+    let reference_config = ConcurrencyConfig {
+        decode_concurrency: 1,
+        worker_threads: 1,
+        parallel_way_resolve: false,
+    };
+    let variants = [
+        ConcurrencyConfig {
+            decode_concurrency: 8,
+            worker_threads: 4,
+            parallel_way_resolve: false,
+        },
+        ConcurrencyConfig {
+            decode_concurrency: 1,
+            worker_threads: 1,
+            parallel_way_resolve: true,
+        },
+        ConcurrencyConfig {
+            decode_concurrency: 8,
+            worker_threads: 4,
+            parallel_way_resolve: true,
+        },
+        ConcurrencyConfig {
+            decode_concurrency: 3,
+            worker_threads: 7,
+            parallel_way_resolve: true,
+        },
+    ];
 
-        let node_files = output_bytes(&serial)
+    for layout in ["sidecar", "inline-id"] {
+        let reference = output_dir(&format!("geometry-determinism-{layout}-reference"));
+        assert!(run_with_decode_concurrency(&input, &reference, layout, reference_config).success());
+
+        let node_files = output_bytes(&reference)
             .into_iter()
             .filter(|(name, _)| name.contains("type=node"))
             .count();
@@ -576,6 +619,15 @@ fn output_bytes_do_not_depend_on_concurrency() {
             node_files > 1,
             "{layout}: fixture produced {node_files} node file(s); it must rotate for this test to mean anything"
         );
+
+        for (index, config) in variants.iter().enumerate() {
+            let variant = output_dir(&format!("geometry-determinism-{layout}-variant-{index}"));
+            assert!(
+                run_with_decode_concurrency(&input, &variant, layout, *config).success(),
+                "{layout}: {config:?} failed to run"
+            );
+            assert_same_bytes(&reference, &variant, &format!("{layout} {config:?}"));
+        }
     }
 }
 

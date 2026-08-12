@@ -8,5 +8,13 @@ resolver = "2"
 lto = "thin"
 codegen-units = 1
 
+# Identical codegen to release, plus line tables so perf can resolve frames.
+# `debug = 1` adds no inlining or optimization changes, so a profile taken here
+# describes the same machine code the benchmarks measure.
+[profile.profiling]
+inherits = "release"
+debug = 1
+strip = false
+
 [workspace.dependencies]
 osmpbf = { path = "osmpbf", default-features = false, features = ["rust-zlib", "async"] }

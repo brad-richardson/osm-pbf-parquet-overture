@@ -29,6 +29,8 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use url::Url;
 
+use log::info;
+
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geo_wkb::{Bounds, GeometrySummary, ParsedGeometry, parse_wkb};
 use crate::osm_arrow::{OSMArrowBuilder, OSMType, cached_osm_schema};
@@ -377,6 +379,10 @@ pub struct InlineGeometryWriter {
     /// The single batch whose encode is in flight, if any.
     pending_write: Option<tokio::task::JoinHandle<OsmPbfParquetResult<ActiveFile>>>,
     peak_parquet_memory_bytes: usize,
+    /// Time the driver spent blocked on the in-flight encode. Near zero means
+    /// the driver is the constraint; large means the writer is, and making the
+    /// driver cheaper cannot help until encode is parallelized.
+    pending_wait_micros: u64,
     peak_in_progress_parquet_bytes: usize,
     closed: bool,
 }
@@ -442,6 +448,7 @@ impl InlineGeometryWriter {
             active_file: None,
             pending_write: None,
             peak_parquet_memory_bytes: 0,
+            pending_wait_micros: 0,
             peak_in_progress_parquet_bytes: 0,
             closed: false,
         }
@@ -477,6 +484,10 @@ impl InlineGeometryWriter {
 
     /// High-water mark sampled immediately after a batch is encoded and before
     /// an explicitly bounded row-group flush releases its encoder buffers.
+    pub fn pending_wait_micros(&self) -> u64 {
+        self.pending_wait_micros
+    }
+
     pub fn peak_parquet_memory_bytes(&self) -> usize {
         self.peak_parquet_memory_bytes
     }
@@ -807,6 +818,11 @@ impl InlineGeometryWriter {
         }
         self.flush_batch().await?;
         self.join_pending_write().await?;
+        info!(
+            "{} writer: driver blocked {} ms waiting on encode",
+            self.options.partition.as_str(),
+            self.pending_wait_micros / 1000
+        );
         self.closed = true;
         self.close_active_file().await
     }
@@ -860,7 +876,9 @@ impl InlineGeometryWriter {
         let Some(handle) = self.pending_write.take() else {
             return Ok(());
         };
+        let waited = std::time::Instant::now();
         let active = handle.await??;
+        self.pending_wait_micros += waited.elapsed().as_micros() as u64;
         self.peak_parquet_memory_bytes = self
             .peak_parquet_memory_bytes
             .max(active.writer.memory_size());

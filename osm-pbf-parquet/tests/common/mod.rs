@@ -95,6 +95,16 @@ pub fn write_large_geometry_pbf(label: &str, blocks: u64, nodes_per_block: u64) 
         );
     }
     write_blob(&mut out, "OSMData", geometry_way_block());
+    // Several way blocks, so the way fan-out runs repeatedly and crosses block
+    // boundaries rather than being one two-element batch.
+    let max_node_id = 4 + blocks as i64 * nodes_per_block as i64;
+    for way_block in 0..4i64 {
+        write_blob(
+            &mut out,
+            "OSMData",
+            many_ways_block(100 + way_block * 5_000, 5_000, max_node_id),
+        );
+    }
     write_blob(&mut out, "OSMData", relation_barrier_block());
     out.flush().expect("failed to flush fixture");
     path
@@ -130,6 +140,63 @@ fn header_block() -> Vec<u8> {
     block
         .write_to_bytes()
         .expect("failed to encode HeaderBlock")
+}
+
+/// A way block dense enough to exercise the parallel way path.
+///
+/// The two-way block this replaces could not fail: a fan-out over two items in
+/// one block never crosses a block boundary, never exercises the per-way cursor
+/// against a filtered way, and never resolves a missing ref. This builds
+/// `count` ways spanning several blocks' worth of node IDs, and deliberately
+/// mixes the shapes the way branch distinguishes:
+///
+/// - untagged open ways (LineString)
+/// - closed tagged ways (Polygon, which also forces CCW winding)
+/// - ways whose refs are unresolvable, so `missing_way_refs` is non-zero
+/// - degenerate ways of a single ref, which resolve to null geometry
+fn many_ways_block(first_way_id: i64, count: i64, max_node_id: i64) -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for index in 0..count {
+        let mut way = osmformat::Way::new();
+        way.set_id(first_way_id + index);
+        match index % 4 {
+            0 => {
+                // Open LineString over four real, widely separated nodes.
+                let base = (index * 37) % (max_node_id - 8) + 1;
+                way.refs.extend([base, 3, 5, 7]);
+            }
+            1 => {
+                // Closed ring with a polygonal tag, so it becomes a Polygon.
+                let base = (index * 53) % (max_node_id - 8) + 1;
+                way.refs.extend([base, 2, 3, -5]);
+                way.keys.push(1);
+                way.vals.push(2);
+            }
+            2 => {
+                // References node IDs beyond the fixture, so these are missing.
+                way.refs.extend([max_node_id + 1000 + index, 1, 1]);
+            }
+            _ => {
+                // Single ref: resolves to fewer than two points, so null.
+                way.refs.push((index * 11) % (max_node_id - 1) + 1);
+            }
+        }
+        group.ways.push(way);
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.extend([
+        Vec::new().into(),
+        b"landuse".to_vec().into(),
+        b"forest".to_vec().into(),
+    ]);
+
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode way block")
 }
 
 fn geometry_way_block() -> Vec<u8> {
