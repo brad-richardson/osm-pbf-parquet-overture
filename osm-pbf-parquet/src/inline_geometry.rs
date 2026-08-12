@@ -963,6 +963,15 @@ impl BboxBuilder {
     }
 }
 
+/// Split a dotted column reference into Parquet path parts.
+///
+/// `ColumnPath::from(&str)` takes the whole string as a single part, so a
+/// nested reference like `nds.list.item.ref` silently matches no column and
+/// the override is discarded. `sink.rs` already splits; these writers did not.
+fn column_path(column: &str) -> ColumnPath {
+    ColumnPath::new(column.split('.').map(String::from).collect())
+}
+
 fn writer_properties(options: &InlineGeometryOptions) -> OsmPbfParquetResult<WriterProperties> {
     let id = ColumnPath::from("id");
     let geometry = ColumnPath::from("geometry");
@@ -982,11 +991,11 @@ fn writer_properties(options: &InlineGeometryOptions) -> OsmPbfParquetResult<Wri
         "changeset",
         "timestamp",
     ] {
-        builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+        builder = builder.set_column_dictionary_enabled(column_path(column), false);
     }
     if options.partition != OSMType::Node {
         for column in ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] {
-            builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+            builder = builder.set_column_dictionary_enabled(column_path(column), false);
         }
     }
 
