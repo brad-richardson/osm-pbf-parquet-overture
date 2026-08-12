@@ -374,6 +374,8 @@ pub struct InlineGeometryWriter {
     pending_bytes: usize,
     pending_rows: usize,
     active_file: Option<ActiveFile>,
+    /// The single batch whose encode is in flight, if any.
+    pending_write: Option<tokio::task::JoinHandle<OsmPbfParquetResult<ActiveFile>>>,
     peak_parquet_memory_bytes: usize,
     peak_in_progress_parquet_bytes: usize,
     closed: bool,
@@ -438,6 +440,7 @@ impl InlineGeometryWriter {
             pending_bytes: 0,
             pending_rows: 0,
             active_file: None,
+            pending_write: None,
             peak_parquet_memory_bytes: 0,
             peak_in_progress_parquet_bytes: 0,
             closed: false,
@@ -803,6 +806,7 @@ impl InlineGeometryWriter {
             return Err(OsmPbfParquetError::WriterClosed);
         }
         self.flush_batch().await?;
+        self.join_pending_write().await?;
         self.closed = true;
         self.close_active_file().await
     }
@@ -846,14 +850,38 @@ impl InlineGeometryWriter {
         Ok(())
     }
 
+    /// Wait for the in-flight batch, then apply its telemetry and rotation.
+    ///
+    /// Rotation is deferred to here rather than decided at submit time, so a
+    /// batch is still written to exactly the file it would have gone to
+    /// sequentially: the previous batch's rotation completes before the next is
+    /// ever submitted.
+    async fn join_pending_write(&mut self) -> OsmPbfParquetResult<()> {
+        let Some(handle) = self.pending_write.take() else {
+            return Ok(());
+        };
+        let active = handle.await??;
+        self.peak_parquet_memory_bytes = self
+            .peak_parquet_memory_bytes
+            .max(active.writer.memory_size());
+        self.peak_in_progress_parquet_bytes = self
+            .peak_in_progress_parquet_bytes
+            .max(active.writer.in_progress_size());
+        let file_bytes = active.writer.bytes_written() + active.writer.in_progress_size();
+        self.active_file = Some(active);
+        if file_bytes >= self.options.target_file_bytes {
+            self.close_active_file().await?;
+        }
+        Ok(())
+    }
+
     async fn flush_batch(&mut self) -> OsmPbfParquetResult<()> {
         if self.pending_rows == 0 {
             return Ok(());
         }
-        if self.active_file.is_none() {
-            self.open_active_file()?;
-        }
 
+        // Build the batch first: it reads only the builders, so it overlaps the
+        // encode of the batch before it.
         let raw = self.osm.finish()?;
         debug_assert_eq!(raw.num_rows(), self.pending_rows);
         let mut columns = raw.columns().to_vec();
@@ -862,31 +890,37 @@ impl InlineGeometryWriter {
             columns.push(Arc::new(bboxes.finish()?) as ArrayRef);
         }
         let batch = RecordBatch::try_new(inline_geometry_schema(&self.options.partition), columns)?;
-
-        let active = self
-            .active_file
-            .as_mut()
-            .ok_or(OsmPbfParquetError::WriterClosed)?;
-        active.writer.write(&batch).await?;
-        self.peak_parquet_memory_bytes = self
-            .peak_parquet_memory_bytes
-            .max(active.writer.memory_size());
-        self.peak_in_progress_parquet_bytes = self
-            .peak_in_progress_parquet_bytes
-            .max(active.writer.in_progress_size());
-        if self.options.flush_row_group_after_batch {
-            active.writer.flush().await?;
-        }
-        active
-            .summary
-            .merge(std::mem::take(&mut self.pending_summary));
+        let summary = std::mem::take(&mut self.pending_summary);
         self.pending_bytes = 0;
         self.pending_rows = 0;
 
-        let file_bytes = active.writer.bytes_written() + active.writer.in_progress_size();
-        if file_bytes >= self.options.target_file_bytes {
-            self.close_active_file().await?;
+        // Exactly one encode is in flight at a time. Depth beyond one would let
+        // a later batch's rotation be decided before an earlier one landed,
+        // which moves file boundaries and therefore output bytes.
+        self.join_pending_write().await?;
+        if self.active_file.is_none() {
+            self.open_active_file()?;
         }
+        let mut active = self
+            .active_file
+            .take()
+            .ok_or(OsmPbfParquetError::WriterClosed)?;
+        active.summary.merge(summary);
+
+        // `AsyncArrowWriter::write` is async in name only: Arrow encoding, page
+        // assembly, and zstd all run synchronously on the caller. Moving it to a
+        // blocking thread takes that off the ordered driver future, which is the
+        // whole pipeline's single core.
+        let flush_row_group = self.options.flush_row_group_after_batch;
+        self.pending_write = Some(tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                active.writer.write(&batch).await?;
+                if flush_row_group {
+                    active.writer.flush().await?;
+                }
+                OsmPbfParquetResult::Ok(active)
+            })
+        }));
         Ok(())
     }
 

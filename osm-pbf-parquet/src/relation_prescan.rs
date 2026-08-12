@@ -309,6 +309,11 @@ where
     pub fn finish(mut self) -> RelationDependencySelection {
         self.required_way_ids.sort_unstable();
         self.required_way_ids.dedup();
+        // `dedup` moves the length but never the capacity, and this vector is
+        // live for the whole run. The planet pushes roughly 36M member way IDs,
+        // which lands in a 67M-element buffer: about 512 MB held, half of it
+        // slack that nothing will ever use again.
+        self.required_way_ids.shrink_to_fit();
         self.stats.unique_way_dependencies = self.required_way_ids.len() as u64;
         RelationDependencySelection {
             relations: self.relations,

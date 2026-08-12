@@ -231,7 +231,9 @@ impl MutableShard {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<CompletedShard, NodeLocationError> {
+    /// Seal this shard. `durable` forces the shard's bytes to the device before
+    /// returning; it is only worth its cost when the index is being kept.
+    fn finish(mut self, durable: bool) -> Result<CompletedShard, NodeLocationError> {
         self.coordinates
             .flush()
             .map_err(|error| storage_error("flush coordinates", &self.path, error))?;
@@ -278,17 +280,34 @@ impl MutableShard {
             self.entries,
             file_bytes,
         );
-        self.metadata
-            .flush()
-            .map_err(|error| storage_error("flush shard metadata", &self.path, error))?;
+        // Sealing a shard sits directly between the last node of this shard and
+        // the first node of the next, so anything synchronous here stalls the
+        // node stream. Neither durability call is needed to read the index back:
+        // `FrozenShard::open` reopens through the page cache, which is coherent
+        // with `write(2)` and with a dropped `MmapMut`, and the COMPLETE marker
+        // is only written once every shard has finished. Forcing bytes to the
+        // device therefore only buys survival of a machine crash, which matters
+        // solely for an index the caller asked to keep -- a scratch index is
+        // rebuilt from the PBF instead.
+        if durable {
+            self.metadata
+                .flush()
+                .map_err(|error| storage_error("flush shard metadata", &self.path, error))?;
+        } else {
+            self.metadata
+                .flush_async()
+                .map_err(|error| storage_error("flush shard metadata", &self.path, error))?;
+        }
         self.coordinates
             .get_ref()
             .set_len(file_bytes)
             .map_err(|error| storage_error("finalize shard size", &self.path, error))?;
-        self.coordinates
-            .get_ref()
-            .sync_all()
-            .map_err(|error| storage_error("sync shard", &self.path, error))?;
+        if durable {
+            self.coordinates
+                .get_ref()
+                .sync_all()
+                .map_err(|error| storage_error("sync shard", &self.path, error))?;
+        }
         drop(self.metadata);
         drop(self.coordinates);
         Ok(CompletedShard {
@@ -588,7 +607,8 @@ impl MmapRankNodeLocationStore {
 
     fn finish_active(&mut self) -> Result<(), NodeLocationError> {
         if let Some(active) = self.active.take() {
-            self.completed.push(active.finish()?);
+            let durable = self.persistence == ScratchPersistence::Keep;
+            self.completed.push(active.finish(durable)?);
         }
         Ok(())
     }

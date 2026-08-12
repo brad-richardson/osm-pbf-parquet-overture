@@ -195,7 +195,10 @@ where
     C: IntoIterator<Item = P>,
     P: Into<Option<CoordinateE7>>,
 {
-    let mut points = Vec::new();
+    // The ref count is known at every call site, so let the iterator hand over
+    // its lower bound rather than replaying the doubling ladder per way.
+    let coordinates = coordinates.into_iter();
+    let mut points = Vec::with_capacity(coordinates.size_hint().0);
     for coordinate in coordinates {
         let Some(coordinate) = coordinate.into() else {
             continue;
