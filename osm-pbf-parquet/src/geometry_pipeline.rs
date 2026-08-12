@@ -143,8 +143,19 @@ pub struct GeometryArgs {
     /// loop stays strictly sequential. Where `--prefetch-way-refs` raises queue
     /// depth only for pages it can predict, this raises it for every lookup,
     /// which is what a drive sitting idle at queue depth one calls for.
+    /// Accepted for compatibility; the fan-out is on by default now. Kept so
+    /// existing command lines and scripts keep working.
     #[arg(long)]
     pub parallel_way_resolve: bool,
+
+    /// Resolve and encode ways strictly sequentially.
+    ///
+    /// The fan-out is byte-identical at any width and measured faster in both
+    /// regimes -- with the index resident it still halves the way phase,
+    /// because per-way encode is CPU parallelism rather than fault overlap. This
+    /// exists to isolate it when debugging, and for the determinism tests.
+    #[arg(long, conflicts_with = "parallel_way_resolve")]
+    pub no_parallel_way_resolve: bool,
 
     /// Input object-store read buffer size.
     #[arg(long, default_value_t = 16)]
@@ -391,6 +402,11 @@ impl GeometryArgs {
                     "relation_scratch_limit_gb is too large".to_string(),
                 )
             })
+    }
+
+    /// Whether the way phase fans out. On unless explicitly disabled.
+    pub fn use_parallel_way_resolve(&self) -> bool {
+        !self.no_parallel_way_resolve
     }
 
     pub fn get_worker_threads(&self) -> usize {
@@ -753,7 +769,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     // sized one for the way phase, matching what the relation topology path
     // already does. Output is byte-identical at any width; this only bounds how
     // much of the machine the run takes.
-    let way_pool = if args.parallel_way_resolve {
+    let way_pool = if args.use_parallel_way_resolve() {
         Some(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(args.get_worker_threads())
@@ -796,7 +812,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                         phase: &mut phase,
                         prefetch_way_refs: args.prefetch_way_refs,
                         prefetch_buffer: &mut prefetch_buffer,
-                        parallel_way_resolve: args.parallel_way_resolve,
+                        parallel_way_resolve: args.use_parallel_way_resolve(),
                         resolve_refs: &mut resolve_refs,
                         resolved: &mut resolved,
                         prepared_ways: &mut prepared_ways,

@@ -567,9 +567,9 @@ fn run_with_decode_concurrency(
         .arg("--worker-threads")
         .arg(config.worker_threads.to_string())
         .args(if config.parallel_way_resolve {
-            ["--parallel-way-resolve"].as_slice()
-        } else {
             [].as_slice()
+        } else {
+            ["--no-parallel-way-resolve"].as_slice()
         })
         .arg("--node-memory-mb")
         .arg("64")
