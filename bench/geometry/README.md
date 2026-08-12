@@ -1132,3 +1132,67 @@ architecture is chosen.
   the pinned Overture rules and writes its geometry column with Sedona's
   GeoParquet writer. Its CRS and covering options make the physical output
   conform to the common two-column sidecar contract above.
+
+## Where the single-host run actually spends its time (2026-08-12)
+
+The overnight session closed by naming "ordered parallel PBF decode and way
+construction" as the strongest next optimization, on the evidence that the
+core used about one CPU regardless of `--worker-threads`. That reading of
+the symptom was right and the diagnosis was wrong. Decode is not the
+bottleneck, and neither is way construction.
+
+Input: `bench/data/maine-bbox.osm.pbf`, a `--strategy simple` bbox extract
+of `-71.1,42.9,-66.9,47.5` from `planet-260803.osm.pbf`, 145,903,128 bytes,
+17,784,225 nodes, 1,168,853 ways, 15,791 relations, header advertising
+`Sort.Type_then_ID`. Machine: 20 cores, 62 GiB RAM, warm page cache, sidecar
+layout, `complete` profile, zstd 3 unless stated.
+
+Decode concurrency, all outputs byte-identical:
+
+| run | wall | CPU | max RSS |
+|---|---:|---:|---:|
+| sequential decode (previous binary) | 11.63 s | 102% | 1.16 GiB |
+| `--decode-concurrency 2` | 11.56 s | 109% | 1.18 GiB |
+| `--decode-concurrency 4` | 11.15 s | 118% | 1.20 GiB |
+| `--decode-concurrency 8` | 10.75 s | 130% | 1.23 GiB |
+| `--decode-concurrency 12` | 10.53 s | 124% | 1.25 GiB |
+
+9% at best, and that is the ceiling rather than a tuning failure: the new
+`blob_decode_micros` counter puts decode at 1.09 s of the 11.63 s run, so
+removing all of it could not have bought more. Decode was under 10% of the
+loop the whole time.
+
+Decomposing the rest:
+
+| measurement | wall | note |
+|---|---:|---|
+| `--node-index-report-only` | 3.98 s | decode plus node index, no writing, no ways |
+| full run, `--decode-concurrency 8` | 10.92 s | node phase 7.23 s, way phase 3.64 s |
+| same, `--expected-nodes 17784225` | 10.47 s | removes all 25 index growths |
+| same, `--compression 0` | 8.49 s | |
+| both | 8.09 s | |
+
+So the ~11 s divides roughly into: node index build 3.9 s, Parquet encode
+and compression 2.4 s, Arrow row building and WKB encode about 3.3 s, way
+ref resolution about 1.4 s, decode 1.1 s. Preallocating the node index is
+worth only 0.45 s despite eliminating 25 rehashes, which is a smaller effect
+than the sizing discussion implied.
+
+Compression level, same run:
+
+| level | wall | output |
+|---|---:|---:|
+| 0 | 8.35 s | 753 MB |
+| 1 | 9.51 s | 472 MB |
+| 3 (default) | 10.74 s | 455 MB |
+| 6 | 14.17 s | 425 MB |
+
+Level 1 gives back 1.2 s for 3.7% more bytes. The default is not changed
+here, but for a throughput-oriented run it is the better trade.
+
+**The next optimization is the writer, not the reader.** Parquet encoding
+and compression are about 2.4 s of serial work on the critical path, and
+they depend on nothing the following blocks need. Moving `flush_batch` onto
+a bounded background queue would overlap them with node indexing and ref
+resolution. That is worth more than everything decode parallelism could
+have offered, and it is the reason CPU stays near one core.
