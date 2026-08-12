@@ -41,6 +41,10 @@ path = "src/main.rs"
 name = "osm-pbf-geometry"
 path = "src/bin/osm-pbf-geometry.rs"
 
+[[bin]]
+name = "osm-node-demand"
+path = "src/bin/osm-node-demand.rs"
+
 [[bench]]
 name = "benchmark"
 harness = false

@@ -135,6 +135,17 @@ pub struct GeometryArgs {
     #[arg(long)]
     pub prefetch_way_refs: bool,
 
+    /// Resolve each block's way refs across cores before encoding them.
+    ///
+    /// Once the node index is frozen it is immutable and `get` takes `&self`,
+    /// so a block's lookups are independent and can run in parallel. Ordered
+    /// output is unaffected: results land in input order and the encode/write
+    /// loop stays strictly sequential. Where `--prefetch-way-refs` raises queue
+    /// depth only for pages it can predict, this raises it for every lookup,
+    /// which is what a drive sitting idle at queue depth one calls for.
+    #[arg(long)]
+    pub parallel_way_resolve: bool,
+
     /// Input object-store read buffer size.
     #[arg(long, default_value_t = 16)]
     pub input_buffer_size_mb: usize,
@@ -525,6 +536,11 @@ struct GeometryBlockState<'a> {
     phase: &'a mut Phase,
     prefetch_way_refs: bool,
     prefetch_buffer: &'a mut Vec<i64>,
+    parallel_way_resolve: bool,
+    /// Every ref of every way in the block, concatenated in element order.
+    resolve_refs: &'a mut Vec<i64>,
+    /// Coordinates for `resolve_refs`, index for index.
+    resolved: &'a mut Vec<Option<CoordinateE7>>,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<GeometryOutputWriter>,
     way_writer: &'a mut GeometryOutputWriter,
@@ -709,6 +725,8 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     let mut relation_dependency_cursor = 0usize;
     let mut last_way_id = None;
     let mut prefetch_buffer: Vec<i64> = Vec::new();
+    let mut resolve_refs: Vec<i64> = Vec::new();
+    let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -737,6 +755,9 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                         phase: &mut phase,
                         prefetch_way_refs: args.prefetch_way_refs,
                         prefetch_buffer: &mut prefetch_buffer,
+                        parallel_way_resolve: args.parallel_way_resolve,
+                        resolve_refs: &mut resolve_refs,
+                        resolved: &mut resolved,
                         node_store: node_store.as_mut(),
                         node_writer: &mut node_writer,
                         way_writer: &mut way_writer,
@@ -1334,6 +1355,9 @@ async fn process_geometry_block(
         phase,
         prefetch_way_refs,
         prefetch_buffer,
+        parallel_way_resolve,
+        resolve_refs,
+        resolved,
         node_store,
         node_writer,
         way_writer,
@@ -1362,6 +1386,39 @@ async fn process_geometry_block(
         node_store.prefetch(prefetch_buffer);
         stats.prefetched_refs += prefetch_buffer.len() as u64;
     }
+
+    // Resolve the whole block's refs across cores. The index is frozen and
+    // `get` is `&self`, so these lookups are independent; each one that misses
+    // is its own outstanding read, which is how the queue depth rises. Results
+    // are written positionally, so this is order-preserving and the sequential
+    // loop below consumes them by offset. Filtered ways are resolved too --
+    // their refs still occupy slots so the offsets stay aligned -- which is
+    // free under the Complete profile and wasted work under a filtering one.
+    // Decided once, here, and never re-read from `phase`: the transition block
+    // enters with phase Nodes and flips to Ways partway through its own element
+    // loop, so testing the phase again below would consume a buffer this pass
+    // never filled.
+    let block_was_resolved = parallel_way_resolve && *phase == Phase::Ways;
+    if block_was_resolved {
+        resolve_refs.clear();
+        for element in block.elements() {
+            if let Element::Way(way) = element {
+                resolve_refs.extend(way.refs());
+            }
+        }
+        resolved.clear();
+        resolved.resize(resolve_refs.len(), None);
+        let store: &dyn NodeLocationStore = &*node_store;
+        resolve_refs
+            .par_iter()
+            .zip(resolved.par_iter_mut())
+            .for_each(|(&node_id, slot)| {
+                *slot = store.get(node_id);
+            });
+    }
+    // Offset of the current way's refs within `resolved`. Advances for every
+    // way seen, emitted or not, so it tracks `resolve_refs` exactly.
+    let mut resolve_cursor = 0usize;
 
     for element in block.elements() {
         match element {
@@ -1440,6 +1497,8 @@ async fn process_geometry_block(
 
                 stats.ways += 1;
                 stats.input_way_refs += way.refs().len() as u64;
+                let resolve_start = resolve_cursor;
+                resolve_cursor += way.refs().len();
                 let emit_root = profile == GeometryProfile::Complete
                     || is_tight_base_root_candidate(BaseElementKind::Way, way.tags());
                 let emit_relation_input = relation_dependencies.is_some_and(|dependencies| {
@@ -1457,12 +1516,18 @@ async fn process_geometry_block(
                 let mut missing = 0u64;
                 let refs = way.refs();
                 stats.way_refs += refs.len() as u64;
-                let coordinates = refs.map(|node_id| {
-                    let coordinate = node_store.get(node_id);
-                    missing += u64::from(coordinate.is_none());
-                    coordinate
-                });
-                let points = resolve_way_coordinates(coordinates);
+                let points = if block_was_resolved {
+                    let slice = &resolved[resolve_start..resolve_start + refs.len()];
+                    missing = slice.iter().filter(|slot| slot.is_none()).count() as u64;
+                    resolve_way_coordinates(slice.iter().copied())
+                } else {
+                    let coordinates = refs.map(|node_id| {
+                        let coordinate = node_store.get(node_id);
+                        missing += u64::from(coordinate.is_none());
+                        coordinate
+                    });
+                    resolve_way_coordinates(coordinates)
+                };
                 stats.missing_way_refs += missing;
 
                 if emit_relation_input {
