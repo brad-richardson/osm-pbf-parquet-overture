@@ -124,6 +124,17 @@ pub struct GeometryArgs {
     #[arg(long, default_value_t = 4)]
     pub decode_concurrency: usize,
 
+    /// Warm each block's node-coordinate pages in ascending node order before
+    /// resolving its ways.
+    ///
+    /// A way's refs are scattered across the node ID space, so resolving them
+    /// in input order is one synchronous page fault per miss at queue depth
+    /// one. Touching the same pages in sorted order first lets the kernel read
+    /// ahead and lets one 4 KiB fetch serve many lookups. It costs a second
+    /// pass over the block's refs and changes no output.
+    #[arg(long)]
+    pub prefetch_way_refs: bool,
+
     /// Input object-store read buffer size.
     #[arg(long, default_value_t = 16)]
     pub input_buffer_size_mb: usize,
@@ -454,6 +465,8 @@ pub struct GeometryRunStats {
     pub node_phase_micros: u64,
     pub way_phase_micros: u64,
     pub relation_phase_micros: u64,
+    /// Distinct node IDs touched by the sorted prefetch pass.
+    pub prefetched_refs: u64,
     /// Wall time inside `Blob::decode`: decompression plus protobuf parsing.
     pub blob_decode_micros: u64,
     /// Wall time turning decoded blocks into indexed coordinates and rows.
@@ -510,6 +523,8 @@ struct BasePrescan {
 
 struct GeometryBlockState<'a> {
     phase: &'a mut Phase,
+    prefetch_way_refs: bool,
+    prefetch_buffer: &'a mut Vec<i64>,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<GeometryOutputWriter>,
     way_writer: &'a mut GeometryOutputWriter,
@@ -693,6 +708,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     let mut phase = Phase::Nodes;
     let mut relation_dependency_cursor = 0usize;
     let mut last_way_id = None;
+    let mut prefetch_buffer: Vec<i64> = Vec::new();
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -719,6 +735,8 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                     &block,
                     GeometryBlockState {
                         phase: &mut phase,
+                        prefetch_way_refs: args.prefetch_way_refs,
+                        prefetch_buffer: &mut prefetch_buffer,
                         node_store: node_store.as_mut(),
                         node_writer: &mut node_writer,
                         way_writer: &mut way_writer,
@@ -1314,6 +1332,8 @@ async fn process_geometry_block(
 ) -> OsmPbfParquetResult<bool> {
     let GeometryBlockState {
         phase,
+        prefetch_way_refs,
+        prefetch_buffer,
         node_store,
         node_writer,
         way_writer,
@@ -1326,6 +1346,25 @@ async fn process_geometry_block(
         stats,
         started,
     } = state;
+    // Warm this block's coordinate pages in ascending node order. Purely a
+    // prefetch: every result is discarded and the resolution loop below is
+    // untouched, so output cannot change. Skipped on the transition block,
+    // where the index is not frozen yet and lookups would return nothing.
+    if prefetch_way_refs && *phase == Phase::Ways {
+        prefetch_buffer.clear();
+        for element in block.elements() {
+            if let Element::Way(way) = element {
+                prefetch_buffer.extend(way.refs());
+            }
+        }
+        prefetch_buffer.sort_unstable();
+        prefetch_buffer.dedup();
+        for &node_id in prefetch_buffer.iter() {
+            let _ = node_store.get(node_id);
+        }
+        stats.prefetched_refs += prefetch_buffer.len() as u64;
+    }
+
     for element in block.elements() {
         match element {
             Element::Node(node) => {
