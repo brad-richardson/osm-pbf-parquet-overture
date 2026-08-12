@@ -73,6 +73,33 @@ pub fn write_geometry_pbf(label: &str) -> PathBuf {
     path
 }
 
+/// Writes the same shape as [`write_geometry_pbf`] but with enough nodes to
+/// cross record-batch and output-file thresholds.
+///
+/// The small fixture fits in a single batch and a single file, so it cannot
+/// observe batch or file rotation at all. Determinism tests need an input
+/// where those boundaries actually occur, otherwise they pass vacuously.
+pub fn write_large_geometry_pbf(label: &str, blocks: u64, nodes_per_block: u64) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
+    let file = File::create(&path).expect("failed to create fixture");
+    let mut out = BufWriter::new(file);
+
+    write_blob(&mut out, "OSMHeader", header_block());
+    // Ways reference node IDs 1-4, so the extra nodes follow them in ID order.
+    write_blob(&mut out, "OSMData", dense_block(1, 4));
+    for block in 0..blocks {
+        write_blob(
+            &mut out,
+            "OSMData",
+            dense_block(5 + block * nodes_per_block, nodes_per_block),
+        );
+    }
+    write_blob(&mut out, "OSMData", geometry_way_block());
+    write_blob(&mut out, "OSMData", relation_barrier_block());
+    out.flush().expect("failed to flush fixture");
+    path
+}
+
 /// Writes two selected Base multipolygon relations over explicit square
 /// coordinates. Relation 100 closes from four direct ways; relation 101 has
 /// only one open member and must therefore be emitted with null geometry.

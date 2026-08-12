@@ -465,3 +465,136 @@ fn node_index_report_only_keeps_a_reopenable_index_and_writes_no_geometry() {
     drop(reopened);
     std::fs::remove_dir_all(&scratch).unwrap();
 }
+
+/// Every output file's bytes, keyed by path relative to the output root.
+///
+/// Byte-identity across concurrency is the premise the whole validation
+/// methodology rests on: outputs are compared against DuckDB and Sedona
+/// oracles, and a run whose bytes depend on scheduling cannot be compared
+/// against anything. Until this test existed, that property was only ever
+/// checked by hand.
+fn output_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, root: &Path, into: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("failed to read output directory")
+            .map(|entry| entry.expect("failed to read output entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, root, into);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("output file lives under its root")
+                    .to_string_lossy()
+                    .into_owned();
+                into.push((
+                    relative,
+                    std::fs::read(&path).expect("failed to read output"),
+                ));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    assert!(
+        !files.is_empty(),
+        "no output files under {}",
+        root.display()
+    );
+    files
+}
+
+fn assert_same_bytes(left: &Path, right: &Path, what: &str) {
+    let (a, b) = (output_bytes(left), output_bytes(right));
+    assert_eq!(
+        a.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        b.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        "{what}: output file sets differ"
+    );
+    for ((name, left_bytes), (_, right_bytes)) in a.iter().zip(&b) {
+        assert_eq!(
+            left_bytes.len(),
+            right_bytes.len(),
+            "{what}: {name} differs in length"
+        );
+        assert!(left_bytes == right_bytes, "{what}: {name} differs in bytes");
+    }
+}
+
+fn run_with_decode_concurrency(
+    input: &Path,
+    output: &Path,
+    layout: &str,
+    concurrency: usize,
+) -> std::process::ExitStatus {
+    Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
+        .arg("--input")
+        .arg(input)
+        .arg("--output")
+        .arg(output)
+        .arg("--output-layout")
+        .arg(layout)
+        .arg("--decode-concurrency")
+        .arg(concurrency.to_string())
+        // Force batch and file rotation on a fixture small enough to run in a
+        // test, so those boundaries are actually covered.
+        .arg("--record-batch-target-mb")
+        .arg("1")
+        .arg("--file-target-mb")
+        .arg("1")
+        // Parquet closes a row group on the first batch that reaches this
+        // count, so a limit that is not a multiple of the batch row count
+        // makes row-group boundaries depend on batch boundaries. Without it
+        // the comparison cannot see a change in batching at all.
+        .arg("--max-row-group-count")
+        .arg("50000")
+        .arg("--worker-threads")
+        .arg("4")
+        .arg("--node-memory-mb")
+        .arg("64")
+        .status()
+        .expect("failed to run geometry binary")
+}
+
+#[test]
+fn output_bytes_do_not_depend_on_concurrency() {
+    let input = common::write_large_geometry_pbf("geometry-determinism-input", 12, 40_000);
+    for layout in ["sidecar", "inline-id"] {
+        let serial = output_dir(&format!("geometry-determinism-{layout}-serial"));
+        let parallel = output_dir(&format!("geometry-determinism-{layout}-parallel"));
+        assert!(run_with_decode_concurrency(&input, &serial, layout, 1).success());
+        assert!(run_with_decode_concurrency(&input, &parallel, layout, 8).success());
+        assert_same_bytes(&serial, &parallel, layout);
+
+        let node_files = output_bytes(&serial)
+            .into_iter()
+            .filter(|(name, _)| name.contains("type=node"))
+            .count();
+        assert!(
+            node_files > 1,
+            "{layout}: fixture produced {node_files} node file(s); it must rotate for this test to mean anything"
+        );
+    }
+}
+
+#[test]
+fn relation_topology_output_bytes_do_not_depend_on_workers() {
+    let input = common::write_relation_topology_pbf("geometry-determinism-relation-input");
+    let serial = output_dir("geometry-determinism-relation-serial");
+    let parallel = output_dir("geometry-determinism-relation-parallel");
+    let serial_scratch = output_dir("geometry-determinism-relation-scratch-serial");
+    let parallel_scratch = output_dir("geometry-determinism-relation-scratch-parallel");
+    let serial_telemetry = output_dir("geometry-determinism-relation-serial.json");
+    let parallel_telemetry = output_dir("geometry-determinism-relation-parallel.json");
+
+    assert!(
+        run_relation_topology(&input, &serial, &serial_scratch, &serial_telemetry, 1).success()
+    );
+    assert!(
+        run_relation_topology(&input, &parallel, &parallel_scratch, &parallel_telemetry, 8)
+            .success()
+    );
+    assert_same_bytes(&serial, &parallel, "relation topology");
+}
