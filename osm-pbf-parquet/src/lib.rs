@@ -6,9 +6,22 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub mod error;
+pub mod geometry;
+mod geometry_input;
+pub mod geometry_pipeline;
+pub mod geometry_sidecar;
+pub mod inline_geometry;
+pub mod mmap_rank_node_location;
+pub mod node_location;
 pub mod osm_arrow;
+pub mod overture_base_filter;
 pub mod pbf;
+pub mod relation_prescan;
+pub mod relation_topology;
+pub mod relation_topology_i_overlay;
+pub mod relation_way_store;
 pub mod sink;
+pub mod spatial_layout;
 pub mod util;
 
 use crate::osm_arrow::OSMType;

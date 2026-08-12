@@ -521,6 +521,32 @@ impl AsyncBlobReader {
         }
     }
 
+    /// Creates an asynchronous reader whose first framed blob starts at the
+    /// supplied logical object offset.
+    ///
+    /// `BufReader` itself must already be positioned at the same offset. This
+    /// constructor does not seek. It only enables exact logical PBF progress
+    /// telemetry; it does not measure underlying range-request or buffered
+    /// device bytes, which may be larger.
+    pub fn new_at(
+        reader: object_store::buffered::BufReader,
+        offset: ByteOffset,
+    ) -> AsyncBlobReader {
+        AsyncBlobReader {
+            reader,
+            offset: Some(offset),
+            last_blob_ok: true,
+        }
+    }
+
+    /// Logical object offset immediately after the most recently read blob.
+    ///
+    /// Returns `None` when the initial position was unknown or framing failed.
+    /// Buffered readers may have prefetched beyond this boundary.
+    pub fn byte_offset(&self) -> Option<ByteOffset> {
+        self.offset
+    }
+
     async fn read_blob_header(&mut self) -> Option<Result<fileformat::BlobHeader>> {
         let header_size: u64 = match self.reader.read_u32().await {
             Ok(n) => {
@@ -731,6 +757,18 @@ fn decompress_zlib(bytes: &Bytes, raw_size: Option<i32>) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "async")]
+    use std::sync::Arc;
+
+    #[cfg(feature = "async")]
+    use object_store::ObjectStoreExt;
+
+    #[cfg(feature = "async")]
+    use object_store::memory::InMemory;
+
+    #[cfg(feature = "async")]
+    use protobuf::Message;
+
     #[test]
     fn test_get_type() {
         let pairs = [
@@ -748,5 +786,54 @@ mod tests {
             let blob = Blob::new(ff_header, ff_blob, None);
             assert_eq!(blob.get_type(), blob_type);
         }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn async_reader_reports_exact_logical_frame_boundaries_from_known_offset() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                fn framed(kind: &str) -> Vec<u8> {
+                    let mut inner = fileformat::Blob::new();
+                    inner.set_raw(Vec::<u8>::new().into());
+                    let inner = inner.write_to_bytes().unwrap();
+                    let mut header = fileformat::BlobHeader::new();
+                    header.set_type(kind.into());
+                    header.set_datasize(inner.len() as i32);
+                    let header = header.write_to_bytes().unwrap();
+                    let mut bytes = Vec::new();
+                    bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+                    bytes.extend_from_slice(&header);
+                    bytes.extend_from_slice(&inner);
+                    bytes
+                }
+
+                let first = framed("OSMHeader");
+                let second = framed("OSMData");
+                let mut payload = first.clone();
+                payload.extend_from_slice(&second);
+                let store = Arc::new(InMemory::new());
+                let path = object_store::path::Path::from("offset-test.pbf");
+                store.put(&path, payload.into()).await.unwrap();
+                let metadata = store.head(&path).await.unwrap();
+                let reader =
+                    object_store::buffered::BufReader::with_capacity(store, &metadata, 1024);
+                let mut reader = AsyncBlobReader::new_at(reader, ByteOffset(0));
+                assert_eq!(reader.byte_offset(), Some(ByteOffset(0)));
+                assert!(reader.read_blob().await.unwrap().is_ok());
+                assert_eq!(reader.byte_offset(), Some(ByteOffset(first.len() as u64)));
+                assert!(reader.read_blob().await.unwrap().is_ok());
+                assert_eq!(
+                    reader.byte_offset(),
+                    Some(ByteOffset((first.len() + second.len()) as u64))
+                );
+                assert!(reader.read_blob().await.is_none());
+                // EOF clears the logical position because the legacy reader
+                // cannot distinguish clean EOF from a partial 1-3 byte frame.
+                assert_eq!(reader.byte_offset(), None);
+            });
     }
 }

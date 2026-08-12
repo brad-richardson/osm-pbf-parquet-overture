@@ -6,12 +6,17 @@
 //! binary fixture is committed and the size is a parameter rather than a
 //! property of a checked-in file.
 
+// Each integration-test file compiles this module as a separate crate and
+// intentionally uses only the fixture builder relevant to that test.
+#![allow(dead_code)]
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use osmpbf::osmformat::relation::MemberType;
 use osmpbf::{fileformat, osmformat};
-use protobuf::Message;
+use protobuf::{EnumOrUnknown, Message};
 
 /// Elements per `PrimitiveBlock`, matching what real PBF writers emit.
 const NODES_PER_BLOCK: u64 = 8000;
@@ -53,13 +58,203 @@ pub fn write_dense_node_pbf(label: &str, node_count: u64) -> PathBuf {
     path
 }
 
+/// Writes a tiny type-sorted dependency chain for the geometry-sidecar binary:
+/// four nodes, one open way, one closed forest way, and a relation barrier.
+pub fn write_geometry_pbf(label: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
+    let file = File::create(&path).expect("failed to create fixture");
+    let mut out = BufWriter::new(file);
+
+    write_blob(&mut out, "OSMHeader", header_block());
+    write_blob(&mut out, "OSMData", dense_block(1, 4));
+    write_blob(&mut out, "OSMData", geometry_way_block());
+    write_blob(&mut out, "OSMData", relation_barrier_block());
+    out.flush().expect("failed to flush fixture");
+    path
+}
+
+/// Writes two selected Base multipolygon relations over explicit square
+/// coordinates. Relation 100 closes from four direct ways; relation 101 has
+/// only one open member and must therefore be emitted with null geometry.
+pub fn write_relation_topology_pbf(label: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
+    let file = File::create(&path).expect("failed to create fixture");
+    let mut out = BufWriter::new(file);
+
+    write_blob(&mut out, "OSMHeader", header_block());
+    write_blob(&mut out, "OSMData", relation_topology_node_block());
+    write_blob(&mut out, "OSMData", relation_topology_way_block());
+    write_blob(&mut out, "OSMData", relation_topology_relation_block());
+    out.flush().expect("failed to flush fixture");
+    path
+}
+
 fn header_block() -> Vec<u8> {
     let mut block = osmformat::HeaderBlock::new();
+    let mut bbox = osmformat::HeaderBBox::new();
+    bbox.set_left(-180_000_000_000);
+    bbox.set_right(180_000_000_000);
+    bbox.set_top(-90_000_000_000);
+    bbox.set_bottom(90_000_000_000);
+    block.bbox = protobuf::MessageField::some(bbox);
     block.required_features.push("OsmSchema-V0.6".into());
     block.required_features.push("DenseNodes".into());
+    block.optional_features.push("Sort.Type_then_ID".into());
     block
         .write_to_bytes()
         .expect("failed to encode HeaderBlock")
+}
+
+fn geometry_way_block() -> Vec<u8> {
+    let mut open = osmformat::Way::new();
+    open.set_id(10);
+    open.refs.extend([1, 1]); // node IDs 1, 2
+
+    let mut polygon = osmformat::Way::new();
+    polygon.set_id(11);
+    polygon.refs.extend([1, 1, 1, 1, -3]); // node IDs 1, 2, 3, 4, 1
+    polygon.keys.push(1);
+    polygon.vals.push(2);
+
+    let mut group = osmformat::PrimitiveGroup::new();
+    group.ways.extend([open, polygon]);
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.extend([
+        Vec::new().into(),
+        b"landuse".to_vec().into(),
+        b"forest".to_vec().into(),
+    ]);
+
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode way PrimitiveBlock")
+}
+
+fn relation_topology_node_block() -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for (id, lon, lat) in [
+        (1, 0, 0),
+        (2, 10_000_000, 0),
+        (3, 10_000_000, 10_000_000),
+        (4, 0, 10_000_000),
+    ] {
+        let mut node = osmformat::Node::new();
+        node.set_id(id);
+        node.set_lon(lon);
+        node.set_lat(lat);
+        group.nodes.push(node);
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.push(Vec::new().into());
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block.set_granularity(100);
+    block
+        .write_to_bytes()
+        .expect("failed to encode relation-topology node block")
+}
+
+fn relation_topology_way_block() -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for (id, refs) in [
+        (10, [1, 1]),  // 1 -> 2
+        (11, [2, 1]),  // 2 -> 3
+        (12, [3, 1]),  // 3 -> 4
+        (13, [4, -3]), // 4 -> 1
+    ] {
+        let mut way = osmformat::Way::new();
+        way.set_id(id);
+        way.refs.extend(refs);
+        group.ways.push(way);
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.push(Vec::new().into());
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode relation-topology way block")
+}
+
+fn relation_topology_relation_block() -> Vec<u8> {
+    let mut valid = osmformat::Relation::new();
+    valid.set_id(100);
+    valid.keys.extend([1, 3]);
+    valid.vals.extend([2, 4]);
+    valid.memids.extend([10, 1, 1, 1]);
+    valid.types.extend([
+        EnumOrUnknown::new(MemberType::WAY),
+        EnumOrUnknown::new(MemberType::WAY),
+        EnumOrUnknown::new(MemberType::WAY),
+        EnumOrUnknown::new(MemberType::WAY),
+    ]);
+    valid.roles_sid.extend([5, 5, 5, 5]);
+
+    let mut dangling = osmformat::Relation::new();
+    dangling.set_id(101);
+    dangling.keys.extend([1, 3]);
+    dangling.vals.extend([2, 4]);
+    dangling.memids.push(10);
+    dangling.types.push(EnumOrUnknown::new(MemberType::WAY));
+    dangling.roles_sid.push(5);
+
+    let mut group = osmformat::PrimitiveGroup::new();
+    group.relations.extend([valid, dangling]);
+    let mut stringtable = osmformat::StringTable::new();
+    for value in ["", "type", "multipolygon", "natural", "water", "outer"] {
+        stringtable.s.push(value.as_bytes().to_vec().into());
+    }
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode relation-topology relation block")
+}
+
+fn relation_barrier_block() -> Vec<u8> {
+    let mut relation = osmformat::Relation::new();
+    relation.set_id(20);
+    relation.keys.extend([1, 3]);
+    relation.vals.extend([2, 4]);
+    // Direct way 10 is a relation dependency; way 11 is excluded by the
+    // exact lowercase subarea role. The nested relation is ignored at depth 0.
+    relation.memids.extend([10, 1, 88]);
+    relation.types.extend([
+        EnumOrUnknown::new(MemberType::WAY),
+        EnumOrUnknown::new(MemberType::WAY),
+        EnumOrUnknown::new(MemberType::RELATION),
+    ]);
+    relation.roles_sid.extend([5, 6, 5]);
+    let mut group = osmformat::PrimitiveGroup::new();
+    group.relations.push(relation);
+
+    let mut stringtable = osmformat::StringTable::new();
+    for value in [
+        "",
+        "type",
+        "multipolygon",
+        "natural",
+        "water",
+        "outer",
+        "subarea",
+    ] {
+        stringtable.s.push(value.as_bytes().to_vec().into());
+    }
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode relation PrimitiveBlock")
 }
 
 fn dense_block(first_id: u64, count: u64) -> Vec<u8> {

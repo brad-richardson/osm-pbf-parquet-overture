@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="osm-pbf-parquet relation geometry fixture">
+  <node id="1" version="1" lat="0" lon="0" />
+  <node id="2" version="1" lat="0" lon="4" />
+  <node id="3" version="1" lat="4" lon="4" />
+  <node id="4" version="1" lat="4" lon="0" />
+
+  <node id="5" version="1" lat="1" lon="1" />
+  <node id="6" version="1" lat="1" lon="2" />
+  <node id="7" version="1" lat="2" lon="2" />
+  <node id="8" version="1" lat="2" lon="1" />
+
+  <node id="9" version="1" lat="10" lon="10" />
+  <node id="10" version="1" lat="10" lon="14" />
+  <node id="11" version="1" lat="14" lon="14" />
+  <node id="12" version="1" lat="14" lon="10" />
+
+  <node id="13" version="1" lat="40" lon="40" />
+  <node id="14" version="1" lat="40" lon="44" />
+
+  <node id="15" version="1" lat="20" lon="20" />
+  <node id="16" version="1" lat="24" lon="24" />
+  <node id="17" version="1" lat="24" lon="20" />
+  <node id="18" version="1" lat="20" lon="24" />
+
+  <!-- Closed outer and the same outer split across two open ways. -->
+  <way id="1000" version="1">
+    <nd ref="1" /><nd ref="2" /><nd ref="3" /><nd ref="4" /><nd ref="1" />
+  </way>
+  <way id="1001" version="1">
+    <nd ref="1" /><nd ref="2" /><nd ref="3" />
+  </way>
+  <way id="1002" version="1">
+    <nd ref="3" /><nd ref="4" /><nd ref="1" />
+  </way>
+  <way id="1003" version="1">
+    <nd ref="5" /><nd ref="6" /><nd ref="7" /><nd ref="8" /><nd ref="5" />
+  </way>
+  <way id="1004" version="1">
+    <nd ref="9" /><nd ref="10" /><nd ref="11" /><nd ref="12" /><nd ref="9" />
+  </way>
+  <way id="1005" version="1">
+    <nd ref="13" /><nd ref="14" />
+  </way>
+  <way id="1006" version="1">
+    <nd ref="15" /><nd ref="16" /><nd ref="17" /><nd ref="18" /><nd ref="15" />
+  </way>
+
+  <!-- natural=water makes every relation an Overture Base-selected root. -->
+  <relation id="3000" version="1">
+    <member type="way" ref="1000" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="closed_outer" />
+  </relation>
+  <relation id="3001" version="1">
+    <member type="way" ref="1001" role="outer" />
+    <member type="way" ref="1002" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="stitched_outer" />
+  </relation>
+  <relation id="3002" version="1">
+    <member type="way" ref="1001" role="outer" />
+    <member type="way" ref="1002" role="outer" />
+    <member type="way" ref="1003" role="inner" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="hole" />
+  </relation>
+  <relation id="3003" version="1">
+    <member type="way" ref="1000" role="outer" />
+    <member type="way" ref="1004" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="disjoint_shells" />
+  </relation>
+  <relation id="3004" version="1">
+    <member type="way" ref="1001" role="outer" />
+    <member type="way" ref="1002" role="outer" />
+    <member type="way" ref="1005" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="dangling_discards_closed_ring" />
+  </relation>
+  <relation id="3005" version="1">
+    <member type="way" ref="1001" role="outer" />
+    <member type="way" ref="1002" role="outer" />
+    <member type="way" ref="9999" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="missing_way_ignored" />
+  </relation>
+  <relation id="3006" version="1">
+    <member type="way" ref="9999" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="missing_way_only" />
+  </relation>
+  <relation id="3007" version="1">
+    <member type="way" ref="1006" role="outer" />
+    <tag k="type" v="multipolygon" /><tag k="natural" v="water" />
+    <tag k="name" v="bowtie" />
+  </relation>
+</osm>

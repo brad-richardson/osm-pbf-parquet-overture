@@ -4,6 +4,67 @@ Reproducible comparison of OSM PBF -> columnar transcode tools:
 osm-pbf-parquet (this repo), DuckDB `ST_ReadOSM`, Apache Sedona
 (single-node Spark, via `uv`), osm-parquetizer, osm2orc.
 
+The node/way GeoParquet experiment has a separate common projection,
+executable Overture/Sedona reference, DuckDB generator, adversarial fixture,
+and type-aware comparator. See [geometry/README.md](geometry/README.md).
+
+The existing runner can time its three geometry wrappers (dependency setup must
+already be complete; use `UV_OFFLINE=1` and a local `SEDONA_JAR` for a strict
+local run—uv's offline flag alone does not disable Spark's Ivy resolver):
+
+```bash
+UV_OFFLINE=1 bench/run.sh \
+  --input /data/extract.osm.pbf \
+  --output /scratch/osm-geometry \
+  --tools rust-geometry,duckdb-geometry,sedona-geometry \
+  --workers 8 --label geometry-extract \
+  --validate-geometry --geometry-reference sedona-geometry
+```
+
+Do not add `--validate` to that run: the original aggregate validator targets
+the full raw OSM schema. `--validate-geometry` runs after timing and stores
+both text and JSON reports; a mismatch makes the runner fail. Wrappers that
+expose phase telemetry write `<tool>.phases.json` beside the normal timing
+logs.
+
+The wrapper defaults to `RUST_GEOMETRY_PROFILE=complete`, which is the only
+apples-to-apples lane for the common Sedona/DuckDB validator. Set
+`RUST_GEOMETRY_PROFILE=overture-base` for the pinned Base working-set
+experiment; it intentionally filters public rows and adds
+`type=relation_way` in sidecar layout, so validate its selection contract separately rather than
+against the complete reference output.
+
+The Rust wrapper also accepts
+`RUST_GEOMETRY_OUTPUT_LAYOUT=sidecar|inline-id|inline-spatial`. Inline layouts
+preserve the raw twelve OSM columns and append
+GeoParquet WKB plus a physical bbox covering. The bounded spatial variant is
+an explicit layout experiment configured with
+`RUST_GEOMETRY_SPATIAL_BUCKETS`, `RUST_GEOMETRY_SPATIAL_BUFFER_MB`,
+`RUST_GEOMETRY_SPATIAL_CUT_STRATEGY`, `RUST_GEOMETRY_SPATIAL_DENSITY_BINS`, and
+`RUST_GEOMETRY_SPATIAL_ACTIVE_WRITERS`. Direct immutable-object streaming
+currently requires ordinary buckets no greater than active writers; the
+documented Poland experiment uses four density-weighted buckets and four
+writers. The rejected 64-bucket/four-writer Maine canary created 792 tiny
+files. Spatial layout is not the default. `geometry/evaluate_inline_layouts.py` compares two inline
+roots, including full-row fingerprints, exact keyed WKB/bboxes, Parquet
+layout, metadata pruning, and timed bbox scans.
+
+For a full-planet node-index experiment without writing the much larger Point
+sidecar, set `RUST_GEOMETRY_NODE_BACKEND=mmap-rank`,
+`RUST_GEOMETRY_NODE_SCRATCH_DIR` to a fast local-NVMe parent, and
+`RUST_GEOMETRY_NODE_INDEX_REPORT_ONLY=1`. Fixed 2^28-ID shards use a presence
+bitmap, rank prefixes, and packed coordinates. The scratch limit is configured
+by `RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB` in binary GiB. Each run creates a
+unique child; it is deleted after telemetry unless
+`RUST_GEOMETRY_KEEP_NODE_INDEX=1`, and the supplied parent is never removed.
+
+The full geometry validator refuses more than five million rows per side by
+default. Tune it through `--geometry-max-rows`,
+`--geometry-validator-memory-limit`, and
+`--geometry-validator-temp-directory`. `--geometry-allow-large` requires an
+explicit temp directory and still performs a full join; it is not the future
+sampled/global-fingerprint planet mode.
+
 ## Setup
 
 1. `cp bench/config.env.example bench/config.env` and set tool paths.
@@ -57,6 +118,11 @@ full-pass equivalence check between two *same-schema* outputs, use an
 order-independent row fingerprint instead:
 `SELECT count(*), sum(hash(t)) FROM read_parquet('.../type=way/*.parquet') t`
 per type on both sides.
+
+Do not use that aggregate validator for geometry. Geometry equality needs
+row coverage, exact type and structure, and type-aware coordinates; in
+particular, topologically equal reversed LineStrings are not equivalent OSM
+ways. Use `bench/validate_geometry.py` as described in the geometry README.
 
 ## S3 output variants (MinIO)
 

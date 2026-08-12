@@ -1,0 +1,43 @@
+{
+  "attributes": {
+    "type": true,
+    "id": true,
+    "version": false,
+    "changeset": false,
+    "timestamp": false,
+    "uid": false,
+    "user": false,
+    "way_nodes": false
+  },
+  "format_options": {},
+  "linear_tags": null,
+  "area_tags": [
+    "aeroway",
+    "amenity",
+    "boundary!=place",
+    "building",
+    "building:part",
+    "golf",
+    "harbour",
+    "historic",
+    "landuse",
+    "leisure!=track",
+    "man_made",
+    "military",
+    "natural",
+    "office",
+    "place",
+    "power",
+    "public_transport",
+    "shop",
+    "sport",
+    "tourism",
+    "water",
+    "waterway",
+    "wetland",
+    "area",
+    "area:*"
+  ],
+  "exclude_tags": [],
+  "include_tags": []
+}

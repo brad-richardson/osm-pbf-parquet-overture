@@ -1,0 +1,685 @@
+//! Deterministic relation-member stitching before polygon topology.
+//!
+//! This is the dependency-free half of Overture's current full-build relation
+//! geometry path. It mirrors the member mapping and Python `merge_lines` UDF in
+//! `tf-data-platform` at commit
+//! `ddb5b13bc6fa870948de886a322db3d756976e84`:
+//!
+//! * consider direct way members only;
+//! * discard the exact, case-sensitive role `subarea` (a missing role is empty);
+//! * deduplicate a way within a root at its first eligible member position;
+//! * ignore ways whose raw LineString geometry is null;
+//! * sort by original position and apply the same deliberately greedy stitch;
+//! * split closed walks into cycles in the same discovery order.
+//!
+//! Coordinates stay on the OSM E7 grid throughout this stage. Member roles
+//! such as `outer` and `inner` do not affect ring construction. In the reference
+//! implementation their meaning emerges later by making each ring valid and
+//! folding the polygons with symmetric difference (XOR).
+//!
+//! That later operation is intentionally not approximated here. Exact parity
+//! requires a robust topology engine with JTS-compatible `MakeValid`, precision
+//! reduction, polygon extraction, zero-width buffering, symmetric difference,
+//! and final counter-clockwise normalization. In particular, the reference:
+//!
+//! 1. parses every emitted ring as a Polygon, applies `MakeValid`, then reduces
+//!    precision to seven decimal places;
+//! 2. divides rings by emitted position into groups of 700 and folds each group
+//!    with symmetric difference, repairing invalid operands with
+//!    `Buffer(MakeValid(x), 0)` and repairing/reducing the accumulator before
+//!    each subsequent operation (extracting polygonal components when it is a
+//!    GeometryCollection);
+//! 3. applies that same fold to the group results; and
+//! 4. turns an empty result into null, otherwise applies final `MakeValid` and
+//!    `ForcePolygonCCW`.
+//!
+//! Spark's `collect_list` in both folds has no explicit positional sort, so even
+//! the reference does not state a stable post-shuffle operand order. Choosing a
+//! topology engine—and whether reproducibility or incidental Spark fold order
+//! is the compatibility target—is a deployment decision, not a stitching
+//! detail.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::fmt;
+
+use crate::geometry::CoordinateE7;
+
+/// Overture's distributed polygon fold groups rings in chunks of this size.
+///
+/// A topology backend that targets exact full-build behavior must preserve the
+/// two-level, 700-ring fold rather than assuming XOR associativity in finite
+/// precision.
+pub const OVERTURE_RELATION_XOR_GROUP_SIZE: usize = 700;
+
+/// Decimal precision used at the polygon-topology boundary.
+pub const OVERTURE_RELATION_PRECISION_DIGITS: u8 = 7;
+
+/// One direct relation-way occurrence before role filtering and deduplication.
+///
+/// `role == None` models Spark's null member role. The reference coalesces it
+/// to the empty string, so it is eligible. Geometry is deliberately supplied
+/// by a separate way-ID lookup to model the relation-way sidecar join and to
+/// make duplicate-way behavior unambiguous.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelationWayMemberRef<'a> {
+    pub way_id: i64,
+    pub position: usize,
+    pub role: Option<&'a str>,
+}
+
+/// One ring produced by the reference-compatible greedy stitch/cycle split.
+///
+/// The first and last coordinates are equal and there are at least four
+/// coordinates. Orientation is intentionally unchanged at this stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationRing {
+    pub coordinates: Vec<CoordinateE7>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NullRelationGeometryReason {
+    /// No eligible resolved member line formed a ring.
+    NoClosedRings,
+    /// At least one open component could not be closed by the greedy stitch.
+    ///
+    /// This invalidates the whole relation in the reference UDF, including any
+    /// otherwise valid rings found before the dangling component.
+    UnclosedLinework,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelationRingOutcome {
+    Rings(Vec<RelationRing>),
+    Null(NullRelationGeometryReason),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RelationRingAssemblyStats {
+    /// Direct way occurrences presented to this stage, including `subarea`.
+    pub direct_way_member_occurrences: usize,
+    pub subarea_members_skipped: usize,
+    /// Repeated eligible way IDs discarded after sorting by member position.
+    pub duplicate_way_members_skipped: usize,
+    /// Unique eligible way IDs with no non-null relation-way sidecar geometry.
+    pub missing_way_geometries: usize,
+    /// Non-null raw LineStrings consumed after filtering and deduplication.
+    pub input_lines: usize,
+    /// Closed input lines, including too-short closed lines.
+    pub input_closed_lines: usize,
+    pub input_open_lines: usize,
+    /// Closed inputs with at most three coordinates, ignored by the reference.
+    pub short_closed_lines_skipped: usize,
+    pub joins: usize,
+    pub reversed_joins: usize,
+    pub rings_emitted: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationRingAssembly {
+    pub relation_id: i64,
+    pub outcome: RelationRingOutcome,
+    pub stats: RelationRingAssemblyStats,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelationTopologyError {
+    /// The current relation-way producer writes null for fewer than two points,
+    /// so a non-null value this short violates the sidecar contract.
+    WayLineTooShort {
+        relation_id: i64,
+        way_id: i64,
+        point_count: usize,
+    },
+}
+
+impl fmt::Display for RelationTopologyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WayLineTooShort {
+                relation_id,
+                way_id,
+                point_count,
+            } => write!(
+                formatter,
+                "relation {relation_id} way {way_id} has a non-null LineString with only {point_count} point(s)"
+            ),
+        }
+    }
+}
+
+impl Error for RelationTopologyError {}
+
+/// Assemble E7 rings using Overture's current direct-member semantics.
+///
+/// `line_for_way` models the inner join to the raw `relation_way` sidecar. It
+/// is invoked once for each unique, eligible way ID, in ascending member
+/// position. `None` is ignored exactly like a missing row or null geometry in
+/// the reference join.
+///
+/// This function intentionally reproduces a consequential limitation of the
+/// Python UDF: an open chain is extended only at its end. It never prepends a
+/// candidate at the chain's start, and one unclosed component makes the whole
+/// result null.
+pub fn assemble_relation_rings<'line, 'role, M, F>(
+    relation_id: i64,
+    members: M,
+    mut line_for_way: F,
+) -> Result<RelationRingAssembly, RelationTopologyError>
+where
+    M: IntoIterator<Item = RelationWayMemberRef<'role>>,
+    F: FnMut(i64) -> Option<&'line [CoordinateE7]>,
+{
+    let mut stats = RelationRingAssemblyStats::default();
+    let mut eligible = Vec::new();
+    for member in members {
+        stats.direct_way_member_occurrences += 1;
+        if member.role == Some("subarea") {
+            stats.subarea_members_skipped += 1;
+        } else {
+            eligible.push(member);
+        }
+    }
+
+    // `GROUP BY id, member.ref; MIN(pos)` followed by `sort_array`.
+    eligible.sort_by_key(|member| member.position);
+    let mut seen_way_ids = HashSet::with_capacity(eligible.len());
+    let mut lines = Vec::with_capacity(eligible.len());
+    for member in eligible {
+        if !seen_way_ids.insert(member.way_id) {
+            stats.duplicate_way_members_skipped += 1;
+            continue;
+        }
+        let Some(points) = line_for_way(member.way_id) else {
+            stats.missing_way_geometries += 1;
+            continue;
+        };
+        if points.len() < 2 {
+            return Err(RelationTopologyError::WayLineTooShort {
+                relation_id,
+                way_id: member.way_id,
+                point_count: points.len(),
+            });
+        }
+        stats.input_lines += 1;
+        lines.push(points.to_vec());
+    }
+
+    let mut merged_lines = Vec::new();
+    let mut open_lines = Vec::new();
+    for line in lines {
+        if line.first() == line.last() {
+            stats.input_closed_lines += 1;
+            if line.len() > 3 {
+                merged_lines.push(line);
+            } else {
+                stats.short_closed_lines_skipped += 1;
+            }
+        } else {
+            stats.input_open_lines += 1;
+            open_lines.push(line);
+        }
+    }
+
+    // Match `_merge_lines`: seed from the end (highest remaining member
+    // position), then scan targets from the beginning (lowest position).
+    while let Some(mut current_line) = open_lines.pop() {
+        loop {
+            let current_end = *current_line
+                .last()
+                .expect("non-null relation-way lines have at least two points");
+            let Some((target_index, reverse)) =
+                open_lines.iter().enumerate().find_map(|(index, target)| {
+                    if target.first() == Some(&current_end) {
+                        Some((index, false))
+                    } else if target.last() == Some(&current_end) {
+                        Some((index, true))
+                    } else {
+                        None
+                    }
+                })
+            else {
+                break;
+            };
+
+            let target = open_lines.remove(target_index);
+            if reverse {
+                current_line.extend(target.iter().rev().skip(1).copied());
+                stats.reversed_joins += 1;
+            } else {
+                current_line.extend(target.iter().skip(1).copied());
+            }
+            stats.joins += 1;
+        }
+
+        if current_line.len() > 3 && current_line.first() == current_line.last() {
+            merged_lines.push(current_line);
+        } else {
+            return Ok(RelationRingAssembly {
+                relation_id,
+                outcome: RelationRingOutcome::Null(NullRelationGeometryReason::UnclosedLinework),
+                stats,
+            });
+        }
+    }
+
+    let mut rings = Vec::new();
+    for line in merged_lines {
+        let unique_count = line
+            .iter()
+            .map(|coordinate| coordinate.pack())
+            .collect::<HashSet<_>>()
+            .len();
+        if line.len() - unique_count == 1 {
+            rings.push(RelationRing { coordinates: line });
+        } else {
+            rings.extend(
+                split_cycles(line)
+                    .into_iter()
+                    .map(|coordinates| RelationRing { coordinates }),
+            );
+        }
+    }
+    stats.rings_emitted = rings.len();
+
+    let outcome = if rings.is_empty() {
+        RelationRingOutcome::Null(NullRelationGeometryReason::NoClosedRings)
+    } else {
+        RelationRingOutcome::Rings(rings)
+    };
+    Ok(RelationRingAssembly {
+        relation_id,
+        outcome,
+        stats,
+    })
+}
+
+/// Decode the exact 2D WKB LineString contract written by `relation_way`.
+///
+/// Both standard WKB byte orders are accepted for convenient fixture and
+/// interoperability testing. EWKB flags, dimensions, SRIDs, trailing bytes,
+/// and fewer than two points are rejected. Coordinates are quantized back to
+/// E7, so all subsequent endpoint comparisons use the same precision model as
+/// the producer and Overture's `ST_ReducePrecision(..., 7)` boundary.
+pub fn decode_relation_way_linestring_wkb(
+    wkb: &[u8],
+) -> Result<Vec<CoordinateE7>, RelationWayWkbError> {
+    if wkb.len() < 9 {
+        return Err(RelationWayWkbError::TooShort { actual: wkb.len() });
+    }
+    let byte_order = match wkb[0] {
+        0 => ByteOrder::Big,
+        1 => ByteOrder::Little,
+        value => return Err(RelationWayWkbError::InvalidByteOrder(value)),
+    };
+    let geometry_type = read_u32(&wkb[1..5], byte_order);
+    if geometry_type != 2 {
+        return Err(RelationWayWkbError::WrongGeometryType(geometry_type));
+    }
+    let point_count = read_u32(&wkb[5..9], byte_order);
+    if point_count < 2 {
+        return Err(RelationWayWkbError::TooFewPoints(point_count));
+    }
+    let expected = usize::try_from(point_count)
+        .ok()
+        .and_then(|count| count.checked_mul(16))
+        .and_then(|coordinate_bytes| 9usize.checked_add(coordinate_bytes))
+        .ok_or(RelationWayWkbError::SizeOverflow(point_count))?;
+    if wkb.len() != expected {
+        return Err(RelationWayWkbError::LengthMismatch {
+            expected,
+            actual: wkb.len(),
+        });
+    }
+
+    let mut points = Vec::with_capacity(point_count as usize);
+    for (index, coordinate) in wkb[9..].chunks_exact(16).enumerate() {
+        let longitude = read_f64(&coordinate[..8], byte_order);
+        let latitude = read_f64(&coordinate[8..], byte_order);
+        let Some(coordinate) = CoordinateE7::from_degrees(longitude, latitude) else {
+            return Err(RelationWayWkbError::InvalidCoordinate { index });
+        };
+        points.push(coordinate);
+    }
+    Ok(points)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelationWayWkbError {
+    TooShort { actual: usize },
+    InvalidByteOrder(u8),
+    WrongGeometryType(u32),
+    TooFewPoints(u32),
+    SizeOverflow(u32),
+    LengthMismatch { expected: usize, actual: usize },
+    InvalidCoordinate { index: usize },
+}
+
+impl fmt::Display for RelationWayWkbError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort { actual } => write!(
+                formatter,
+                "relation-way WKB is {actual} bytes; a LineString header needs at least 9"
+            ),
+            Self::InvalidByteOrder(value) => {
+                write!(formatter, "invalid WKB byte-order marker {value}")
+            }
+            Self::WrongGeometryType(value) => {
+                write!(
+                    formatter,
+                    "expected 2D WKB LineString type 2, found {value}"
+                )
+            }
+            Self::TooFewPoints(value) => {
+                write!(
+                    formatter,
+                    "relation-way LineString has only {value} point(s)"
+                )
+            }
+            Self::SizeOverflow(value) => {
+                write!(
+                    formatter,
+                    "WKB point count {value} overflows the platform size"
+                )
+            }
+            Self::LengthMismatch { expected, actual } => write!(
+                formatter,
+                "relation-way WKB length mismatch: expected {expected} bytes, found {actual}"
+            ),
+            Self::InvalidCoordinate { index } => write!(
+                formatter,
+                "relation-way WKB coordinate {index} is non-finite or outside CRS84"
+            ),
+        }
+    }
+}
+
+impl Error for RelationWayWkbError {}
+
+#[derive(Clone, Copy)]
+enum ByteOrder {
+    Big,
+    Little,
+}
+
+fn read_u32(bytes: &[u8], byte_order: ByteOrder) -> u32 {
+    let bytes: [u8; 4] = bytes.try_into().expect("caller supplies four bytes");
+    match byte_order {
+        ByteOrder::Big => u32::from_be_bytes(bytes),
+        ByteOrder::Little => u32::from_le_bytes(bytes),
+    }
+}
+
+fn read_f64(bytes: &[u8], byte_order: ByteOrder) -> f64 {
+    let bytes: [u8; 8] = bytes.try_into().expect("caller supplies eight bytes");
+    match byte_order {
+        ByteOrder::Big => f64::from_be_bytes(bytes),
+        ByteOrder::Little => f64::from_le_bytes(bytes),
+    }
+}
+
+/// Port of `_get_all_cycles`, including its handling of short repeats and its
+/// destructive extraction order.
+fn split_cycles(mut line: Vec<CoordinateE7>) -> Vec<Vec<CoordinateE7>> {
+    let mut results = Vec::new();
+    loop {
+        let unique_count = line
+            .iter()
+            .map(|coordinate| coordinate.pack())
+            .collect::<HashSet<_>>()
+            .len();
+        if line.len() - unique_count == 1 && line.len() > 3 && line.first() == line.last() {
+            results.push(line);
+            break;
+        }
+
+        let mut visited = HashMap::new();
+        let mut extracted = None;
+        for (index, coordinate) in line.iter().enumerate() {
+            let key = coordinate.pack();
+            if let Some(&start_index) = visited.get(&key) {
+                if index - start_index > 2 {
+                    extracted = Some((start_index, index));
+                    break;
+                }
+            } else {
+                visited.insert(key, index);
+            }
+        }
+        let Some((start_index, end_index)) = extracted else {
+            break;
+        };
+        results.push(line[start_index..=end_index].to_vec());
+        // Python: `line[start_index:end_index] = []`. Keep the repeated end
+        // coordinate as the junction for the remaining walk.
+        line.drain(start_index..end_index);
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::encode_relation_way_linestring_wkb;
+
+    fn c(lon: i32, lat: i32) -> CoordinateE7 {
+        CoordinateE7::from_e7(lon, lat).unwrap()
+    }
+
+    fn member<'a>(way_id: i64, position: usize, role: Option<&'a str>) -> RelationWayMemberRef<'a> {
+        RelationWayMemberRef {
+            way_id,
+            position,
+            role,
+        }
+    }
+
+    fn rings(assembly: &RelationRingAssembly) -> &[RelationRing] {
+        match &assembly.outcome {
+            RelationRingOutcome::Rings(rings) => rings,
+            RelationRingOutcome::Null(reason) => panic!("expected rings, got {reason:?}"),
+        }
+    }
+
+    #[test]
+    fn greedy_stitch_seeds_last_and_reverses_only_matching_target_ends() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(10, 10);
+        let d = c(0, 10);
+        let lines = HashMap::from([
+            (10, vec![a, b]),
+            (11, vec![c0, b]),
+            (12, vec![c0, d]),
+            (13, vec![d, a]),
+        ]);
+        let assembly = assemble_relation_rings(
+            100,
+            [
+                member(10, 0, Some("outer")),
+                member(11, 1, Some("inner")),
+                member(12, 2, None),
+                member(13, 3, Some("anything")),
+            ],
+            |id| lines.get(&id).map(Vec::as_slice),
+        )
+        .unwrap();
+
+        assert_eq!(rings(&assembly)[0].coordinates, vec![d, a, b, c0, d]);
+        assert_eq!(assembly.stats.joins, 3);
+        assert_eq!(assembly.stats.reversed_joins, 1);
+    }
+
+    #[test]
+    fn it_does_not_prepend_and_one_dangling_chain_discards_closed_rings() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(20, 0);
+        let square = vec![c(0, 10), c(10, 10), c(10, 20), c(0, 10)];
+        let lines = HashMap::from([(1, square), (2, vec![a, b]), (3, vec![b, c0])]);
+        let assembly = assemble_relation_rings(
+            101,
+            [
+                member(1, 0, Some("outer")),
+                member(2, 1, Some("outer")),
+                member(3, 2, Some("outer")),
+            ],
+            |id| lines.get(&id).map(Vec::as_slice),
+        )
+        .unwrap();
+
+        // The highest-position B->C line is the seed. A->B could close the
+        // component only by prepending, which the Python reference never does.
+        assert_eq!(
+            assembly.outcome,
+            RelationRingOutcome::Null(NullRelationGeometryReason::UnclosedLinework)
+        );
+    }
+
+    #[test]
+    fn role_filter_precedes_first_position_dedup_and_missing_ways_are_ignored() {
+        let first = vec![c(0, 0), c(10, 0), c(10, 10), c(0, 0)];
+        let second = vec![c(20, 0), c(30, 0), c(30, 10), c(20, 0)];
+        let lines = HashMap::from([(10, first.clone()), (20, second.clone())]);
+        let mut lookups = Vec::new();
+        let assembly = assemble_relation_rings(
+            102,
+            [
+                member(10, 9, Some("outer")),
+                member(20, 5, Some("Subarea")),
+                member(10, 2, Some("outer")),
+                member(10, 0, Some("subarea")),
+                member(30, 3, None),
+            ],
+            |id| {
+                lookups.push(id);
+                lines.get(&id).map(Vec::as_slice)
+            },
+        )
+        .unwrap();
+
+        // Exact lowercase subarea is removed before MIN(pos); the duplicate
+        // way then resolves once at position 2. `Subarea` and null are eligible.
+        assert_eq!(lookups, vec![10, 30, 20]);
+        assert_eq!(
+            rings(&assembly)
+                .iter()
+                .map(|ring| ring.coordinates.clone())
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert_eq!(assembly.stats.subarea_members_skipped, 1);
+        assert_eq!(assembly.stats.duplicate_way_members_skipped, 1);
+        assert_eq!(assembly.stats.missing_way_geometries, 1);
+    }
+
+    #[test]
+    fn short_closed_lines_are_ignored_like_the_python_udf() {
+        let short = vec![c(0, 0), c(10, 0), c(0, 0)];
+        let assembly =
+            assemble_relation_rings(103, [member(1, 0, None)], |_| Some(&short)).unwrap();
+        assert_eq!(
+            assembly.outcome,
+            RelationRingOutcome::Null(NullRelationGeometryReason::NoClosedRings)
+        );
+        assert_eq!(assembly.stats.short_closed_lines_skipped, 1);
+    }
+
+    #[test]
+    fn self_touching_closed_walk_splits_cycles_in_discovery_order() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(5, 10);
+        let d = c(-10, 0);
+        let e = c(-5, 10);
+        let figure_eight = vec![a, b, c0, a, d, e, a];
+        let assembly =
+            assemble_relation_rings(104, [member(1, 0, Some("outer"))], |_| Some(&figure_eight))
+                .unwrap();
+        assert_eq!(
+            rings(&assembly)
+                .iter()
+                .map(|ring| ring.coordinates.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![a, b, c0, a], vec![a, d, e, a]]
+        );
+    }
+
+    #[test]
+    fn invalid_non_null_sidecar_line_is_an_error() {
+        let one = [c(0, 0)];
+        assert_eq!(
+            assemble_relation_rings(105, [member(9, 0, None)], |_| Some(&one)),
+            Err(RelationTopologyError::WayLineTooShort {
+                relation_id: 105,
+                way_id: 9,
+                point_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn sidecar_wkb_roundtrips_at_e7() {
+        let points = vec![c(-691_234_568, 447_654_321), c(-691_234_560, 447_654_329)];
+        let wkb = encode_relation_way_linestring_wkb(&points).unwrap().wkb;
+        assert_eq!(decode_relation_way_linestring_wkb(&wkb).unwrap(), points);
+    }
+
+    #[test]
+    fn decoder_accepts_big_endian_and_rejects_non_linestring_contracts() {
+        let mut big = vec![0];
+        big.extend_from_slice(&2u32.to_be_bytes());
+        big.extend_from_slice(&2u32.to_be_bytes());
+        for (lon, lat) in [(1.0f64, 2.0f64), (3.0, 4.0)] {
+            big.extend_from_slice(&lon.to_be_bytes());
+            big.extend_from_slice(&lat.to_be_bytes());
+        }
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&big).unwrap(),
+            vec![c(10_000_000, 20_000_000), c(30_000_000, 40_000_000)]
+        );
+
+        let mut point = big.clone();
+        point[1..5].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&point),
+            Err(RelationWayWkbError::WrongGeometryType(1))
+        );
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&big[..big.len() - 1]),
+            Err(RelationWayWkbError::LengthMismatch {
+                expected: big.len(),
+                actual: big.len() - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_bad_markers_counts_and_coordinates() {
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&[7; 9]),
+            Err(RelationWayWkbError::InvalidByteOrder(7))
+        );
+
+        let mut empty = vec![1];
+        empty.extend_from_slice(&2u32.to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&empty),
+            Err(RelationWayWkbError::TooFewPoints(0))
+        );
+
+        let mut invalid = vec![1];
+        invalid.extend_from_slice(&2u32.to_le_bytes());
+        invalid.extend_from_slice(&2u32.to_le_bytes());
+        for (lon, lat) in [(f64::NAN, 0.0f64), (0.0, 0.0)] {
+            invalid.extend_from_slice(&lon.to_le_bytes());
+            invalid.extend_from_slice(&lat.to_le_bytes());
+        }
+        assert_eq!(
+            decode_relation_way_linestring_wkb(&invalid),
+            Err(RelationWayWkbError::InvalidCoordinate { index: 0 })
+        );
+    }
+}

@@ -12,5 +12,5 @@ export SPARK_LOCAL_DIRS="${SPARK_LOCAL_DIRS:-${TMPDIR:-/tmp}}"
 exec uv run --quiet \
     --with "apache-sedona[spark]==1.9.0" \
     --with "pyspark==4.0.1" \
-    --with pandas \
+    --with "pandas==3.0.5" \
     python "$DIR/sedona_job.py" "$INPUT" "$OUTDIR" "$WORKERS"

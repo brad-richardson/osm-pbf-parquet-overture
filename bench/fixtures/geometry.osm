@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="osm-pbf-parquet geometry fixture">
+  <node id="1" version="1" lat="0.0" lon="0.0" />
+  <node id="2" version="1" lat="0.0" lon="1.0" />
+  <node id="3" version="1" lat="1.0" lon="1.0" />
+  <node id="4" version="1" lat="1.0" lon="0.0" />
+  <node id="5" version="1" lat="0.5" lon="0.5" />
+  <!-- A distinct id at the same coordinate exercises coordinate, not ref, dedup. -->
+  <node id="6" version="1" lat="0.0" lon="0.0" />
+  <!-- Non-symmetric lon/lat values catch axis swaps in the fixture oracle. -->
+  <node id="7" version="1" lat="12.3456789" lon="-45.6789012" />
+
+  <!-- An area tag does not turn an open way into a polygon. -->
+  <way id="101" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <tag k="building" v="yes" />
+  </way>
+
+  <!-- Clockwise input must become a counter-clockwise Polygon. -->
+  <way id="102" version="1">
+    <nd ref="1" />
+    <nd ref="4" />
+    <nd ref="3" />
+    <nd ref="2" />
+    <nd ref="1" />
+    <tag k="building" v="yes" />
+  </way>
+
+  <!-- Geometric closure alone is not sufficient. -->
+  <way id="103" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <nd ref="1" />
+    <tag k="highway" v="residential" />
+  </way>
+
+  <!-- area=no overrides otherwise polygonal tags. -->
+  <way id="104" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <nd ref="1" />
+    <tag k="building" v="yes" />
+    <tag k="area" v="no" />
+  </way>
+
+  <!-- Any area:* key is polygonal in Overture's current rule set. -->
+  <way id="105" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <nd ref="1" />
+    <tag k="area:highway" v="yes" />
+  </way>
+
+  <!-- Adjacent duplicate coordinates collapse, while the final point remains. -->
+  <way id="106" version="1">
+    <nd ref="1" />
+    <nd ref="6" />
+    <nd ref="2" />
+  </way>
+
+  <!-- After coordinate deduplication only one point remains: null geometry. -->
+  <way id="107" version="1">
+    <nd ref="1" />
+    <nd ref="6" />
+  </way>
+
+  <!-- Missing refs are discarded by Overture's inner join. -->
+  <way id="108" version="1">
+    <nd ref="1" />
+    <nd ref="9999" />
+    <nd ref="2" />
+  </way>
+
+  <!-- boundary=place and leisure=track are explicit non-area exceptions. -->
+  <way id="109" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <nd ref="1" />
+    <tag k="boundary" v="place" />
+  </way>
+  <way id="110" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <nd ref="3" />
+    <nd ref="1" />
+    <tag k="leisure" v="track" />
+  </way>
+
+  <!-- Initial construction is Polygon; Overture's later MakeValid can widen it. -->
+  <way id="111" version="1">
+    <nd ref="1" />
+    <nd ref="3" />
+    <nd ref="4" />
+    <nd ref="2" />
+    <nd ref="1" />
+    <tag k="building" v="yes" />
+  </way>
+</osm>

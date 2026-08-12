@@ -3,8 +3,11 @@
 #
 # Usage:
 #   bench/run.sh --input /path/to/x.osm.pbf --output /scratch/bench-out \
-#       [--tools osm-pbf-parquet,duckdb,osm-parquetizer,osm2orc] \
-#       [--workers 8] [--nice 10] [--cpuset 0-7] [--label mylabel] [--validate]
+#       [--tools osm-pbf-parquet,rust-geometry,duckdb,osm-parquetizer,osm2orc] \
+#       [--workers 8] [--nice 10] [--cpuset 0-7] [--label mylabel] \
+#       [--validate | --validate-geometry \
+#        --geometry-reference sedona-geometry \
+#        --geometry-max-rows 5000000]
 #
 # Tool locations are read from bench/config.env (see config.env.example).
 # Results land in bench/results/<label>/: per-tool time+iostat logs and
@@ -26,12 +29,19 @@ if [[ -z "${BENCH_IN_USER_SCOPE:-}" ]] \
     exec systemd-run --user --scope --quiet --same-dir -- "$BENCH_DIR/run.sh" "$@"
 fi
 
+[[ -f "$BENCH_DIR/config.env" ]] && source "$BENCH_DIR/config.env"
+
 TOOLS="osm-pbf-parquet,duckdb,osm-parquetizer,osm2orc"
 WORKERS=8
 NICENESS=10
 CPUSET=""
 LABEL="$(date +%Y%m%d-%H%M%S)"
-INPUT="" OUTPUT="" VALIDATE=0
+INPUT="" OUTPUT="" VALIDATE=0 VALIDATE_GEOMETRY=0
+GEOMETRY_REFERENCE="sedona-geometry"
+GEOMETRY_MAX_ROWS=5000000
+GEOMETRY_ALLOW_LARGE=0
+GEOMETRY_VALIDATOR_TEMP_DIRECTORY=""
+GEOMETRY_VALIDATOR_MEMORY_LIMIT="${GEOMETRY_VALIDATOR_MEMORY_LIMIT:-8GB}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,21 +53,44 @@ while [[ $# -gt 0 ]]; do
         --cpuset) CPUSET="$2"; shift 2 ;;
         --label) LABEL="$2"; shift 2 ;;
         --validate) VALIDATE=1; shift ;;
+        --validate-geometry) VALIDATE_GEOMETRY=1; shift ;;
+        --geometry-reference) GEOMETRY_REFERENCE="$2"; shift 2 ;;
+        --geometry-max-rows) GEOMETRY_MAX_ROWS="$2"; shift 2 ;;
+        --geometry-allow-large) GEOMETRY_ALLOW_LARGE=1; shift ;;
+        --geometry-validator-temp-directory)
+            GEOMETRY_VALIDATOR_TEMP_DIRECTORY="$2"; shift 2 ;;
+        --geometry-validator-memory-limit)
+            GEOMETRY_VALIDATOR_MEMORY_LIMIT="$2"; shift 2 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 [[ -n "$INPUT" && -n "$OUTPUT" ]] || { echo "--input and --output are required" >&2; exit 2; }
 [[ -f "$INPUT" ]] || { echo "input not found: $INPUT" >&2; exit 2; }
+if [[ $VALIDATE -eq 1 && $VALIDATE_GEOMETRY -eq 1 ]]; then
+    echo "--validate and --validate-geometry target different schemas" >&2
+    exit 2
+fi
+if [[ $VALIDATE_GEOMETRY -eq 1 \
+    && ",$TOOLS," != *",$GEOMETRY_REFERENCE,"* ]]; then
+    echo "geometry reference $GEOMETRY_REFERENCE is not present in --tools" >&2
+    exit 2
+fi
+if [[ $GEOMETRY_ALLOW_LARGE -eq 1 && -z "$GEOMETRY_VALIDATOR_TEMP_DIRECTORY" ]]; then
+    echo "--geometry-allow-large requires --geometry-validator-temp-directory" >&2
+    exit 2
+fi
 # Wrappers resolve paths from other directories (e.g. symlink targets), so
 # a relative --input must be absolutized here
 INPUT="$(realpath "$INPUT")"
-
-[[ -f "$BENCH_DIR/config.env" ]] && source "$BENCH_DIR/config.env"
 
 # Build outside the timed window: with OSM_PBF_PARQUET_BIN unset the wrapper
 # builds from this repo, and a cold cargo build would be charged to the run
 if [[ ",$TOOLS," == *",osm-pbf-parquet,"* && -z "${OSM_PBF_PARQUET_BIN:-}" ]]; then
     cargo build --release --quiet -p osm-pbf-parquet --manifest-path "$BENCH_DIR/../Cargo.toml"
+fi
+if [[ ",$TOOLS," == *",rust-geometry,"* && -z "${OSM_PBF_GEOMETRY_BIN:-}" ]]; then
+    cargo build --release --quiet -p osm-pbf-parquet \
+        --bin osm-pbf-geometry --manifest-path "$BENCH_DIR/../Cargo.toml"
 fi
 
 RESULTS="$BENCH_DIR/results/$LABEL"
@@ -94,13 +127,22 @@ tool_version() { # tool -> "<resolved> | <version>"
         osm-pbf-parquet)
             local bin="${OSM_PBF_PARQUET_BIN:-$BENCH_DIR/../target/release/osm-pbf-parquet}"
             echo "$bin | $("$bin" --version 2>&1 | head -1)" ;;
+        rust-geometry)
+            local bin="${OSM_PBF_GEOMETRY_BIN:-$BENCH_DIR/../target/release/osm-pbf-geometry}"
+            echo "$bin | $("$bin" --version 2>&1 | head -1) | node_backend=${RUST_GEOMETRY_NODE_BACKEND:-sparse}, node_memory_mb=${RUST_GEOMETRY_NODE_MEMORY_MB:-4096}, expected_nodes=${RUST_GEOMETRY_EXPECTED_NODES:-auto}, node_scratch_limit_gib=${RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB:-128}, node_index_report_only=${RUST_GEOMETRY_NODE_INDEX_REPORT_ONLY:-0}" ;;
         duckdb|duckdb-s3)
             local bin="${DUCKDB_BIN:-duckdb}"
             echo "$bin | $("$bin" -csv -noheader -c 'select version();' 2>/dev/null || echo unknown)" ;;
-        sedona|sedona-s3)
+        duckdb-geometry)
+            echo "uv | duckdb==$(grep -o 'duckdb==[0-9.]*' \
+                "$BENCH_DIR/geometry/duckdb_generate.py" | head -1 | cut -d= -f3)" ;;
+        sedona|sedona-s3|sedona-geometry)
             # pinned in the wrapper's uv invocation
-            echo "uv | $(grep -o 'apache-sedona\[spark\]==[0-9.]*' "$BENCH_DIR/tools/sedona.sh" | head -1), \
-$(grep -o 'pyspark==[0-9.]*' "$BENCH_DIR/tools/sedona.sh" | head -1)" ;;
+            local wrapper="$BENCH_DIR/tools/$1.sh"
+            local source="${SEDONA_JAR:-${SEDONA_PACKAGE:-wrapper-maven-pin}}"
+            echo "uv | $(grep -o 'apache-sedona\[spark\]==[0-9.]*' "$wrapper" | head -1), \
+$(grep -o 'pyspark==[0-9.]*' "$wrapper" | head -1), \
+$(grep -o 'pandas==[0-9.]*' "$wrapper" | head -1) | source=$source" ;;
         osm2orc)     echo "${OSM2ORC_BIN:-unset} | $(java_version)" ;;
         osm-parquetizer) echo "${PARQUETIZER_JAR:-unset} | $(java_version)" ;;
         *)           echo "unknown" ;;
@@ -114,6 +156,7 @@ echo "tool versions -> $RESULTS/versions.txt"
 
 SUMMARY="$RESULTS/summary.tsv"
 echo -e "tool\twall_s\tuser_s\tsys_s\tcpu_pct\tmax_rss_mb\tout_bytes\tout_files\tin_dev_r_mbps\tout_dev_w_mbps" > "$SUMMARY"
+RUN_FAILED=0
 
 extract_time_stat() { # file, label
     grep -F "$2" "$1" | head -1 | sed 's/.*: //'
@@ -125,9 +168,14 @@ hms_to_s() { # h:mm:ss or m:ss.xx -> seconds
 
 for tool in ${TOOLS//,/ }; do
     wrapper="$BENCH_DIR/tools/$tool.sh"
-    [[ -x "$wrapper" ]] || { echo "SKIP $tool: no wrapper $wrapper" >&2; continue; }
+    if [[ ! -x "$wrapper" ]]; then
+        echo "SKIP $tool: no wrapper $wrapper" >&2
+        RUN_FAILED=1
+        continue
+    fi
     outdir="$OUTPUT/$tool"
     rm -rf "$outdir"; mkdir -p "$outdir"
+    rm -f "$RESULTS/$tool.phases.json"
 
     echo "=== $tool (workers=$WORKERS nice=$NICENESS) ==="
     # -y skips the since-boot first report, which would bias the averages
@@ -168,6 +216,7 @@ for tool in ${TOOLS//,/ }; do
         if [[ -n "$CG" ]] && ! echo $BASHPID > "$CG/cgroup.procs" 2>/dev/null; then
             touch "$RESULTS/$tool.cgroup_failed"
         fi
+        export BENCH_PHASES_JSON="$RESULTS/$tool.phases.json"
         exec /usr/bin/time -v "${TASKSET[@]}" nice -n "$NICENESS" \
             "$wrapper" "$INPUT" "$outdir" "$WORKERS" > "$RESULTS/$tool.log" 2>&1
     )
@@ -197,6 +246,7 @@ for tool in ${TOOLS//,/ }; do
     if [[ $rc -ne 0 ]]; then
         echo "FAIL $tool rc=$rc (see $RESULTS/$tool.log)"
         echo -e "$tool\tFAIL\t-\t-\t-\t-\t-\t-\t-\t-" >> "$SUMMARY"
+        RUN_FAILED=1
         continue
     fi
 
@@ -233,5 +283,48 @@ column -t "$SUMMARY"
 if [[ $VALIDATE -eq 1 ]]; then
     echo
     echo "=== accuracy comparison ==="
-    "$BENCH_DIR/validate.py" --base "$OUTPUT" --tools "$TOOLS" | tee "$RESULTS/validation.txt"
+    if ! "$BENCH_DIR/validate.py" --base "$OUTPUT" --tools "$TOOLS" \
+        | tee "$RESULTS/validation.txt"; then
+        RUN_FAILED=1
+    fi
+fi
+
+if [[ $VALIDATE_GEOMETRY -eq 1 ]]; then
+    echo
+    echo "=== geometry comparison (reference=$GEOMETRY_REFERENCE) ==="
+    geometry_validator_args=(
+        --threads "$WORKERS"
+        --max-rows "$GEOMETRY_MAX_ROWS"
+        --memory-limit "$GEOMETRY_VALIDATOR_MEMORY_LIMIT"
+    )
+    if [[ -n "$GEOMETRY_VALIDATOR_TEMP_DIRECTORY" ]]; then
+        geometry_validator_args+=(
+            --temp-directory "$GEOMETRY_VALIDATOR_TEMP_DIRECTORY"
+        )
+    fi
+    if [[ $GEOMETRY_ALLOW_LARGE -eq 1 ]]; then
+        geometry_validator_args+=(--allow-large)
+    fi
+    geometry_candidates=0
+    for tool in ${TOOLS//,/ }; do
+        [[ "$tool" == "$GEOMETRY_REFERENCE" ]] && continue
+        geometry_candidates=$((geometry_candidates + 1))
+        echo "--- $tool ---"
+        if ! "$BENCH_DIR/validate_geometry.py" \
+            --candidate "$OUTPUT/$tool" \
+            --reference "$OUTPUT/$GEOMETRY_REFERENCE" \
+            "${geometry_validator_args[@]}" \
+            --json "$RESULTS/$tool.geometry.json" \
+            2>&1 | tee "$RESULTS/$tool.geometry.txt"; then
+            RUN_FAILED=1
+        fi
+    done
+    if [[ $geometry_candidates -eq 0 ]]; then
+        echo "no geometry candidate remains after excluding $GEOMETRY_REFERENCE" >&2
+        RUN_FAILED=1
+    fi
+fi
+
+if [[ $RUN_FAILED -ne 0 ]]; then
+    exit 1
 fi

@@ -1,0 +1,1126 @@
+# Node, way, and relation geometry experiment
+
+This directory is an extract-scale correctness and performance laboratory for
+OSM node/way/relation geometry. It does **not** change the converter's production
+schema yet.
+
+The common output contract is deliberately small:
+
+```text
+type=node/*.parquet  id int64, geometry WKB
+type=way/*.parquet   id int64, geometry WKB nullable
+```
+
+The baked-in `overture-base` working-set profile adds one internal partition:
+
+```text
+type=relation_way/*.parquet  id int64, geometry LineString WKB nullable
+```
+
+These are direct member ways needed by selected Base relations. They remain
+LineStrings even when the same OSM way is a Polygon in `type=way`, matching the
+full-build Overture relation path's use of the pre-polygonized way view.
+
+An explicit region-scale experiment can additionally write:
+
+```text
+type=relation/*.parquet  id int64, geometry Polygon/MultiPolygon WKB nullable
+```
+
+Every selected relation gets a row, including dangling or empty linework as a
+null geometry.
+
+All four partition writers emit real GeoParquet metadata. Keeping geometry as
+an `id + geometry` sidecar lets us measure geometry construction separately
+and avoids rewriting the current wide OSM table while the design is still in
+motion.
+
+All four omit `crs`, invoking GeoParquet's OGC:CRS84 default. The Sedona
+reference sets this writer option explicitly; its SRID-0 default would emit
+`crs: null`, which means unknown rather than longitude/latitude CRS84.
+Sedona 1.9 also creates a physical `geometry_bbox` covering column by default;
+the reference selects its `legacy` covering mode so the timed projection is
+strictly `id + geometry`. Covering-column overhead belongs in a separate
+production-layout comparison.
+
+The `osm-pbf-geometry` binary is the first purpose-built Rust implementation.
+In its default `complete` profile it reads a `Sort.Type_then_ID` PBF once,
+stores regional node coordinates in a bounded packed hash table, writes node
+Points, freezes the index at the first way, resolves each way without globally
+exploding refs, and stops at the relation section. It writes only narrow
+two-column sidecars; DuckDB, Spark, GEOS, and Python are not in its production
+path.
+
+```bash
+cargo build --release --bin osm-pbf-geometry
+target/release/osm-pbf-geometry \
+  --input extract.osm.pbf \
+  --output geometry-sidecar \
+  --node-memory-mb 4096
+```
+
+### Baked-in Overture Base working set
+
+`--profile overture-base` is pinned to tf-data-platform commit `ddb5b13b`.
+It is deliberately code, not a user-supplied Osmium-style filter:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input relation-complete-extract.osm.pbf \
+  --output base-geometry-sidecar \
+  --profile overture-base \
+  --node-memory-mb 4096
+```
+
+The profile applies a conservative rule-anchored necessary condition for the
+four OSM-fed Base types: infrastructure, land, land use, and water. An AST
+audit against the pinned checkout covered all 152 top-level rules and 589
+broad-reachable matching assignments with zero false negatives. Geometry and
+secondary clauses are intentionally relaxed, so some false positives remain.
+Bare `natural=coastline` no longer qualifies; a coastline carrying an
+independent matching tag such as `place=islet` or
+`man_made=breakwater` remains eligible.
+
+Re-run that guard whenever the pinned rule inventory changes:
+
+```bash
+bench/geometry/audit_overture_base_filter.py \
+  --tf-data-platform /path/to/tf-data-platform
+```
+
+This is a Base-only optimization profile, not a replacement for Overture's
+shared geometry dataset: buildings, transportation, and other downstream
+themes require their own audited profiles before being pruned.
+
+Selected relations must have `type=boundary|multipolygon` and a Base rule
+anchor. Only their direct way members are dependencies; exact lowercase
+`subarea` is excluded, repeated way refs retain their first member position,
+and node/relation members are ignored with counters. Nested-relation expansion
+depth is therefore exactly zero, matching the current Overture/Sedona path.
+
+The PBF has no footer index. Base mode starts up to 1 GiB from EOF,
+resynchronizes to two validated PBF blob frames, and widens backward until it
+observes data preceding the relation section. Small regional extracts are
+prescanned in full; on a type-sorted planet this is intended to touch only the
+relation tail plus a small part of the way section. The forward pass still
+retains every node coordinate because nodes precede the selected ways. A later
+reverse relation→way→node pass can prune that index, at the cost of a selected
+way-ref spool.
+
+Without another flag, this milestone emits dependency LineStrings but performs
+no polygon topology and writes no `type=relation` data. That remains the stable
+comparison path.
+
+For the first end-to-end relation experiment, provide an explicit local
+scratch parent:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input relation-complete-extract.osm.pbf \
+  --output base-with-relations \
+  --profile overture-base \
+  --experimental-relation-topology \
+  --relation-scratch-dir /local/nvme/osm-relation-scratch \
+  --relation-scratch-limit-gb 128
+```
+
+The forward way pass writes required E7 LineStrings into a bounded local mmap
+store, then selected roots are stitched and folded with `i_overlay` 8.0.0 on
+an integer E7 grid. The fold order and two-level groups of 700 are
+deterministic. Before telemetry and WKB serialization, the backend uses an
+exact `i128` E7 shoelace sum to enforce counterclockwise exteriors and clockwise
+holes; this output-boundary check does not rely solely on `i_overlay`'s stated
+contour-direction contract. This is deliberately labeled **not JTS/Sedona exact**:
+`i_overlay` repair and integer noding can differ from Sedona/JTS MakeValid,
+precision reduction, buffering, and symmetric difference. Keep
+`--keep-relation-store` only when the frozen scratch artifact is itself under
+investigation; otherwise its unique child is removed after telemetry.
+
+This first topology implementation is region-scale. The relation-tail prescan
+retains selected root tags and members as Rust objects in memory. Millions of
+planet roots need a bounded root spool before the topology flag should be
+treated as a planet architecture.
+
+Compare a Rust relation sidecar with a Sedona GeoParquet reference using the
+relation-specific topology validator:
+
+```bash
+bench/geometry/validate_relations.py \
+  --candidate /tmp/maine-rust \
+  --reference /tmp/maine-sedona \
+  --reference-superset \
+  --memory-limit 8GB \
+  --temp-directory /tmp/relation-validator-spill \
+  --json /tmp/maine-relation-comparison.json
+```
+
+The default requires identical ID coverage. `--reference-superset` is for the
+Maine comparison where Sedona contains every multipolygon/boundary root but
+the Rust candidate contains only Base-selected roots: every candidate ID must
+still exist in the reference, while reference-only IDs are reported as a
+diagnostic. Both modes gate strict `id + nullable WKB` physical schema and
+GeoParquet metadata, unique IDs, candidate coverage, null/malformed/empty/Z/M
+state, exact top-level Polygon versus MultiPolygon type, validity, CCW
+exteriors, clockwise nondegenerate interiors, and `ST_Equals`.
+Component/ring/point counts, planar CRS84 area deltas, normalized WKB, and
+reserialized WKB remain diagnostics because equivalent relation builders can
+order rings and components differently.
+
+Like the node/way validator, it defaults to five million rows per side and an
+8 GB DuckDB memory limit. Larger runs require both `--allow-large` and an
+explicit spill directory. Its pinned script environment is DuckDB 1.5.5,
+NumPy 2.4.2, and PyArrow 25.0.0 on Python 3.11 or newer.
+Structure, E7 winding, and area diagnostics scan one raw WKB value at a time
+through a bounded Arrow UDF. They do not `ST_Dump` vertices into SQL rows;
+doing so duplicates a 421,000-position Maine ring across its exploded rows and
+exceeded an 8 GB DuckDB limit. Non-finite ordinates and raw-stat parse failures
+become row-level hard failures rather than aborting an Arrow vector.
+
+For planet scoping without creating output or allocating the node index, run
+only the tail selector:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input planet.osm.pbf \
+  --profile overture-base \
+  --dependency-report-only
+```
+
+The normal stats line and optional `BENCH_PHASES_JSON` record the selected
+relations, unique member ways, ignored nested members, range start, and
+logical bytes read.
+
+The report-only path was exercised against the local 2026-08-03 planet
+(94,197,298,196 bytes). It resynchronized at byte 93,124,606,685, selected
+6,642,575 Base relation roots and 31,761,276 unique direct member ways, and
+finished in 22.78 seconds with 380 MiB maximum RSS. The selector recorded
+40,278,945 retained member occurrences, 8,515 ignored nested members, and 34
+excluded `subarea` members. It read a 1.073 GB unique tail span; its 1.207 GB
+logical-read counter also includes the overlapping 128 MiB resynchronization
+window. No output directory or node index was created.
+
+The input must advertise `Sort.Type_then_ID`, not merely happen to be ordered.
+This makes the one-pass dependency assumption testable. `osmium sort` adds the
+feature when preparing a regional input. The node-memory option is a hard
+index-heap ceiling including rehash peaks, while allocation grows only with
+observed nodes. `--expected-nodes` avoids growth when a trusted exact census
+is already available and makes that census the run's hard node limit.
+
+`geometry.rs` remains the dependency-free E7/WKB kernel. Nodes use a stack
+`[u8; 21]` WKB value. The current way API still allocates a coordinate vector
+and WKB per way; caller-reused buffers are a straightforward hot-path
+optimization after the regional benchmark establishes
+where time is actually going. The regional packed hash index is deliberately
+not presented as the planet backend.
+
+## Pinned semantics
+
+The reference is the node/way portion of Overture's Sedona implementation in
+`omf.utilities.osm_geometry`, translated without broadening its area rules:
+
+The local reference checkout used for this experiment was
+`OvertureMaps/tf-data-platform` commit `ddb5b13b`; executable comparisons used
+Sedona 1.9.0 / Spark 4.0.1, DuckDB 1.5.5, Osmium 1.16.0, and QuackOSM
+0.17.1/0.18.1.
+That checkout's `save_geo_parquet_osm` writes WKB with Spark's ordinary
+Parquet writer but does not attach a GeoParquet `geo` footer. This experiment
+uses its geometry semantics, then exercises DuckDB's and Sedona's actual
+GeoParquet writers for the sidecar contract.
+
+| Element | Geometry |
+| --- | --- |
+| node | `Point(jts_e7(lon), jts_e7(lat))` |
+| way with fewer than two resolved, adjacent-coordinate-deduplicated points | null |
+| qualifying closed way with more than three points | `Polygon`, exterior forced CCW |
+| every other way | `LineString`, original direction retained |
+
+Way refs are resolved by an inner join. A missing node is discarded; a way
+can therefore become a shorter LineString or null. Adjacent duplicate
+**coordinates** are removed after that join, including distinct node IDs at
+the same coordinate.
+
+`jts_e7` means Sedona/JTS fixed-precision rounding to seven decimal places.
+Its exact negative half-ties round toward positive infinity
+(`-0.00000005 -> 0`), unlike DuckDB's and Rust's default round functions. The
+DuckDB query and Rust kernel implement the JTS behavior explicitly so an
+unusual fine-granularity PBF does not create a silent coordinate mismatch.
+
+The polygon key set is:
+
+```text
+aeroway amenity building building:part golf harbour historic landuse
+man_made military natural office place power public_transport shop sport
+tourism water waterway wetland area area:*
+```
+
+`boundary` qualifies except for `boundary=place`; `leisure` qualifies except
+for `leisure=track`; `area=no` overrides every qualifying key. Closure by
+itself does not imply Polygon.
+
+This is the initial construction stage. Overture later applies `ST_MakeValid`
+to invalid way polygons, which can widen the type to MultiPolygon or
+GeometryCollection. That repair, relations, and complex multipolygons are
+intentionally deferred. The fixture includes a self-crossing way so the
+boundary is visible rather than accidental.
+
+For invalid or degenerate initial rings, only the Polygon type is part of this
+experiment's compatibility contract. Sedona/JTS chooses winding with its
+highest-cap orientation algorithm; the DuckDB and Rust kernels use exact E7
+signed area. They agree on valid rings but can reverse different invalid
+rings, so invalid-ring raw WKB/order remains diagnostic until MakeValid is in
+scope.
+
+## Run the fixture locally
+
+The fixture is XML so expected cases remain reviewable. Build its PBF with
+Osmium, then run the two implementations:
+
+```bash
+work=$(mktemp -d)
+osmium sort bench/fixtures/geometry.osm -o "$work/geometry.osm.pbf"
+
+target/release/osm-pbf-geometry \
+  --input "$work/geometry.osm.pbf" \
+  --output "$work/rust" \
+  --node-memory-mb 64
+
+bench/tools/duckdb-geometry.sh \
+  "$work/geometry.osm.pbf" "$work/duckdb" 4
+
+UV_OFFLINE=1 bench/tools/sedona-geometry.sh \
+  "$work/geometry.osm.pbf" "$work/sedona" 4
+
+bench/geometry/check_fixture.py "$work/duckdb"
+bench/geometry/check_fixture.py "$work/sedona"
+bench/geometry/check_fixture.py "$work/rust"
+
+bench/validate_geometry.py \
+  --candidate "$work/rust" \
+  --reference "$work/sedona"
+```
+
+### Relation topology fixture and Sedona oracle
+
+`bench/fixtures/relation_geometry.osm` isolates eight relation outcomes:
+one closed outer, the same outer stitched from open ways, a hole, disjoint
+shells, a dangling member, a missing member beside a complete shell, a
+missing-only relation, and a self-crossing bowtie. Every relation carries a
+Base rule anchor, so the Rust `overture-base` profile selects all eight.
+
+The expected Overture/JTS result is exact at this fixture's integer-degree
+coordinates:
+
+| ID | case | geometry | area | components |
+| ---: | --- | --- | ---: | ---: |
+| 3000 | closed outer | Polygon | 16 | 1 |
+| 3001 | stitched outer | Polygon | 16 | 1 |
+| 3002 | hole | Polygon with one interior ring | 15 | 1 |
+| 3003 | disjoint shells | MultiPolygon | 32 | 2 |
+| 3004 | dangling member | null | | |
+| 3005 | missing member beside complete shell | Polygon | 16 | 1 |
+| 3006 | missing member only | null | | |
+| 3007 | bowtie repaired into two triangles | MultiPolygon | 8 | 2 |
+
+The dangling case is intentionally strict: Overture's `_merge_lines` returns
+no rings when any joined open component cannot close, even when other members
+already form a complete ring. A missing member behaves differently because
+the way join removes it before `_merge_lines`; it is ignored if another shell
+survives, while a missing-only relation remains null. Member roles affect only
+exact `subarea` exclusion. Outer/inner containment is produced by symmetric
+difference, not by role-directed shell/hole construction.
+
+Create the type-sorted fixture PBF and run the experimental Rust path:
+
+```bash
+relation_work=$(mktemp -d)
+osmium cat \
+  --output-header=sorting=Type_then_ID \
+  -o "$relation_work/relation_geometry.osm.pbf" \
+  bench/fixtures/relation_geometry.osm
+
+target/release/osm-pbf-geometry \
+  --input "$relation_work/relation_geometry.osm.pbf" \
+  --output "$relation_work/rust" \
+  --profile overture-base \
+  --experimental-relation-topology \
+  --node-memory-mb 64 \
+  --relation-scratch-dir "$relation_work"
+```
+
+`bench/geometry/sedona_relation_oracle.py` is a narrow executable translation
+of relation construction in tf-data-platform commit `ddb5b13b`; it writes all
+`type=boundary|multipolygon` rows, including nulls. The source checkout pins
+Sedona 1.6.1 / Spark 3.5 / JTS 1.19.0. The benchmark's newer direct-PBF lane is
+Sedona 1.9.0 / Spark 4.0.1 / JTS 1.20.0. Keep the code commit and engine profile
+separate when recording a result.
+
+Sedona 1.9 includes the `osmpbf` source, so it can run directly. Point
+`SEDONA_JAR` at the matching local shaded jar to keep Spark from consulting
+Ivy/Maven:
+
+```bash
+JAVA_HOME=/path/to/jdk17 \
+SEDONA_JAR=/path/to/sedona-spark-shaded-4.0_2.13-1.9.0.jar \
+UV_OFFLINE=1 \
+ORACLE_WORKERS=4 \
+uv run --quiet \
+  --with 'apache-sedona[spark]==1.9.0' \
+  --with 'pyspark==4.0.1' \
+  --with 'pandas==3.0.5' \
+  python bench/geometry/sedona_relation_oracle.py \
+    "$relation_work/relation_geometry.osm.pbf" \
+    "$relation_work/sedona-1.9"
+
+UV_OFFLINE=1 bench/geometry/validate_relations.py \
+  --candidate "$relation_work/rust" \
+  --reference "$relation_work/sedona-1.9"
+```
+
+Sedona 1.6.1 has no `osmpbf` source. Decode once to the raw aligned-array
+schema with the 1.9 reader, then run all node/way/relation geometry and JTS
+topology under the pinned 1.6.1 engine:
+
+```bash
+JAVA_HOME=/path/to/jdk17 \
+SEDONA_JAR=/path/to/sedona-spark-shaded-4.0_2.13-1.9.0.jar \
+UV_OFFLINE=1 \
+bench/tools/sedona.sh \
+  "$relation_work/relation_geometry.osm.pbf" \
+  "$relation_work/raw" 4
+
+JAVA_HOME=/path/to/jdk17 \
+SEDONA_JAR=/path/to/sedona-spark-shaded-3.5_2.12-1.6.1.jar \
+ORACLE_INPUT_FORMAT=parquet \
+ORACLE_WORKERS=4 \
+SPARK_DRIVER_MEMORY=2g \
+/path/to/python-with-sedona-1.6.1-and-pyspark-3.5 \
+  bench/geometry/sedona_relation_oracle.py \
+  "$relation_work/raw" \
+  "$relation_work/sedona-1.6"
+```
+
+The eight cases produce the same nulls, exact top-level types, component
+counts, areas, topology, and displayed WKT under both engine profiles. That
+does not prove JTS 1.19 and 1.20 are interchangeable for arbitrary invalid
+planet relations; it makes the fixture oracle stable while preserving engine
+provenance. The Rust-versus-Sedona fixture validator reports `MATCH`: all
+null, type, validity, winding, component/ring/point-count, normalized-geometry,
+and topology checks agree. Five raw-WKB differences are diagnostic-only ring
+start/component-order differences.
+
+`UV_OFFLINE=1` is recommended after the pinned Python dependencies have been
+cached. For an enforceably local Sedona run, also set `SEDONA_JAR` to the
+cached shaded jar; uv's offline flag does not disable Spark's separate Ivy
+resolver. The DuckDB spatial extension must also already be installed: the
+generator uses `LOAD spatial`, never `INSTALL spatial`, so a timed/local-only
+run cannot silently fetch it.
+
+The fixture currently produces seven Points and eleven ways: seven
+LineStrings, three Polygons, and one null. DuckDB 1.5.5 and Sedona 1.9.0 match
+on row coverage, nulls, exact types, point counts, ordered coordinates,
+validity, normalized geometry, and reserialized WKB.
+
+### Local extract smoke result
+
+One warm-cache, eight-worker run against the local, gitignored 933,096-byte
+`test/test.osm.pbf` (SHA-256
+`a74253c9149f426b63e5763680af16bb14d346b8b98681dd1ce470ccb88032d2`)
+produced the following. This is a smoke result, not a rankable benchmark: it
+has one repetition, does not control host caches, and Spark startup dominates
+an input this small.
+
+| | DuckDB 1.5.5 | Sedona 1.9.0 |
+| --- | ---: | ---: |
+| process wall time | 0.28 s | 8.36 s |
+| tool-reported geometry phases | 0.202 s | 3.480 s |
+| node Points | 136,976 | 136,976 |
+| way LineStrings | 2,439 | 2,439 |
+| way Polygons | 13,122 | 13,122 |
+| Parquet bytes | 3,943,453 | 3,940,023 |
+| Parquet files | 10 | 2 |
+
+The full validator reported zero coverage, null, type, point-count, validity,
+ordered-coordinate, normalized-WKB, topology, or reserialized-WKB mismatches.
+Resident-memory numbers are deliberately omitted: the simple process sampler
+did not include Sedona's child JVM, so presenting them together would be
+misleading.
+
+### Maine regional result
+
+The purpose-built Rust path was then run against a full-resolution Maine
+extract from the local 2026-08-03 planet. The boundary is the 2025 Census
+TIGER/Line state polygon (`STATEFP=23`), transformed from EPSG:4269 to
+EPSG:4326; the unsimplified exterior has 18,934 positions. `osmium extract
+--strategy complete_ways --option relations=false` produced a
+`Sort.Type_then_ID` PBF with this reproducible identity:
+
+```text
+boundary archive:
+https://www2.census.gov/geo/tiger/TIGER2025/STATE/tl_2025_us_state.zip
+sha256 59a220888a8d9be8117c4fcd38f542bd02d81abf0d198c78113595ad540dd957
+source planet: 94,197,298,196 bytes; replication 2026-08-03T00:00:02Z
+```
+
+```text
+95,044,615 bytes
+sha256 406b7cca632e96d393e3c19728757966944c81063701aa12fc43026368f4ad75
+12,401,341 nodes; 731,770 ways; 0 relations; 0 missing way refs
+```
+
+This is an exploratory single warm-cache run, not a multi-repetition ranking.
+The host was an Intel Core Ultra 7 265K, Linux 7.0, and local ext4 on NVMe;
+all outputs used zstd level 3. DuckDB and Sedona received eight workers. The
+current Rust loop intentionally preserves block order and is still serial, so
+its eight-worker CLI setting only sizes the Tokio runtime and it used one CPU
+core.
+
+| implementation | rows | wall | CPU (user+sys) | max RSS | output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| purpose-built Rust | 13,133,111 | **7.10 s** | **7.19 s** | **714 MiB** | 326.09 MB |
+| DuckDB 1.5.5, two PBF scans | 13,133,111 | 6.29 s | 35.42 s | 7,724 MiB | 350.91 MB |
+| Sedona 1.9.0 / Spark 4.0.1 | 13,133,111 | 22.04 s | not captured | not captured | 350.38 MB |
+
+Sedona's process figure includes JVM startup; its internal geometry stages
+reported 16.96 seconds. `/usr/bin/time` did not retain the killed child JVM's
+resource usage, so fake launcher-only CPU/RSS numbers are intentionally not in
+the table. Rust was 13% slower in wall time than eight-thread DuckDB, while
+using 4.9x less CPU and 10.8x less peak RSS. That makes ordered parallel decode
+and way construction the obvious next performance experiment; it is not
+evidence that the serial prototype is already fully optimized.
+
+Rust's phase counters were 4.30 seconds for node index + Point output and 2.77
+seconds for way lookup + output. The node table held 12.40 million globally
+sparse IDs in a 256 MiB allocation and resolved 13,301,172 way refs. Maine's
+maximum node ID is 14,069,260,467, so a dense regional array would still be
+112.55 GB despite only 0.088% occupancy.
+
+The full type-aware Rust-versus-Sedona comparison reported `MATCH`: zero row
+coverage, null, exact-type, point-count, coordinate-order, validity, winding,
+normalized-WKB, topology, or reserialized-WKB mismatches. It is also a useful
+warning about validation design: the exhaustive 13.13-million-row comparison
+took 59.48 seconds, peaked at 9.2 GiB RSS, and wrote roughly 29.5 GB while
+exploding vertices. A deterministic sampled/global-fingerprint mode is still
+needed before planet validation.
+
+### Inline layout experiment
+
+The next experiment removed the permanent sidecar from the main write path.
+`--output-layout inline-id` appends nullable WKB `geometry` while each raw OSM
+row is already in memory. Nodes retain their existing `lon` and `lat` columns
+for physical pruning and avoid redundant bbox doubles. They are not declared
+as an exact GeoParquet covering: E7 reduction differed from the decoded Maine
+coordinate by one floating-point ULP on 7,166,852 rows. Ways and relations
+additionally carry a physical `bbox` struct, whose paths are declared in each
+GeoParquet 1.1 footer.
+The public rows therefore need no later join or wide-table rewrite.
+Experimental relations retain their complete raw member list; intermediate
+relation-member LineStrings remain only in local scratch and are not published
+as `type=relation_way`.
+
+`--output-layout inline-spatial` is a deliberately bounded alternative. It
+normalizes a 64-bit Hilbert key to the input header bbox, routes rows into a
+small number of contiguous key ranges, and sorts only the rows held in a
+fixed-size buffer. Missing geometry, centers outside the header bbox, and
+oversized extents use an explicit overflow lane. This is coarse lane routing
+plus chunk-local sorting, not an unbounded global sort. These options reproduce
+the Maine comparison:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input /tmp/osm-geometry-maine-benchmark/maine-complete-ways.osm.pbf \
+  --output /tmp/osm-geometry-maine-inline/inline-id-point-compact-v3 \
+  --output-layout inline-id \
+  --profile complete --worker-threads 8 \
+  --expected-nodes 12401341 --max-row-group-count 100000
+
+target/release/osm-pbf-geometry \
+  --input /tmp/osm-geometry-maine-benchmark/maine-complete-ways.osm.pbf \
+  --output /tmp/osm-geometry-maine-inline/inline-spatial-64-point-compact-v3 \
+  --output-layout inline-spatial \
+  --spatial-buckets 64 --spatial-buffer-mb 256 \
+  --profile complete --worker-threads 8 \
+  --expected-nodes 12401341 --max-row-group-count 100000
+```
+
+Both are sequential same-build, warm-cache runs over the exact 13,133,111-row
+primary Maine input above, with zstd level 3. `evaluate_inline_layouts.py`
+exactly compared every keyed WKB and physical spatial bounds and also compared
+order-independent sum/XOR fingerprints of every physical column. It found zero
+missing IDs, geometry changes, or spatial-bound changes, and the all-column
+fingerprints matched. Both runs recorded zero filesystem input after cache
+warmup.
+
+The default evaluator mode retains that exhaustive keyed join for regional
+extracts. For Poland/planet-scale output, use the bounded correctness mode and
+skip the optional bbox timing sweep:
+
+```bash
+python3 bench/geometry/evaluate_inline_layouts.py \
+  --id-root /data/poland-inline-id \
+  --spatial-root /data/poland-inline-spatial \
+  --type node --type way \
+  --duckdb /opt/duckdb \
+  --threads 8 --memory-limit 8GB \
+  --temp-directory /local-nvme/inline-evaluator \
+  --correctness-mode scalable \
+  --correctness-sample-rows 100000 \
+  --skip-timed-queries \
+  --json /data/poland-inline-comparison.json
+```
+
+That mode independently scans each layout for per-type row/null counts and
+order-independent sum/XOR fingerprints of IDs, keyed WKB, keyed spatial
+bounds, and every physical column. It then performs an exact full-column,
+WKB, and bounds join only for a deterministic ID-hash sample (100,000 expected
+rows per type above). It never constructs the full cross-layout keyed join or
+global distinct-ID hash table. The global fingerprints are probabilistic and
+global uniqueness is explicitly reported as unchecked; sampled uniqueness is
+checked exactly. Use the default `--correctness-mode exact` when exhaustive
+key coverage is required and the input is small enough.
+
+| inline layout | wall | CPU | max RSS | output | files / row groups |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ID order | **11.55 s** | **11.79 s** | **589 MiB** | **552.40 MB** | **2 / 133** |
+| 64 Hilbert ranges | 22.90 s | 22.94 s | 1,461 MiB | 590.60 MB | 102 / 206 |
+
+The compact Point choice matters. A deliberately naive first run duplicated
+longitude into `xmin`/`xmax` and latitude into `ymin`/`ymax` for every Point;
+those columns alone compressed to 412 MB. Reusing the physical `lon`/`lat`
+columns for pruning removed them and cut the
+ID-order output from 964.43 MB to 552.40 MB and wall time from 15.03 to 11.55
+seconds. Keeping no redundant node bbox should be the Point representation
+regardless of the final row layout.
+
+For a direct physical-boundary comparison, the current parallel raw writer
+took 0.85 seconds / 5.63 CPU-seconds, peaked at 1,494 MiB, and wrote 202.12 MB;
+the current serial two-column geometry sidecar took 7.61 seconds / 7.77
+CPU-seconds, peaked at 511 MiB, and wrote 326.20 MB. Running both sequentially
+therefore took 8.46 seconds, 13.40 CPU-seconds, at most 1,494 MiB, produced 17
+files totaling 528.31 MB, and read the PBF twice. Inline ID order is currently
+37% slower in wall time, but uses 12% less CPU, 2.54x less peak memory, emits
+only two files, and reads the PBF once. Its 24.08 MB (4.6%) size premium over
+raw plus sidecar is essentially the useful way bbox covering. The remaining
+wall-time gap reflects the ordered serial geometry loop versus the mature
+parallel raw writer, not a required second dataset or join. Inline ID order is
+therefore the better architecture candidate, but not yet the faster
+implementation. It streams directly to the configured object store through
+the ordinary file-rotation path.
+
+Spatial layout did buy real read locality. Across a 4x4 grid over the actual
+Maine geometry envelope, the median row-group candidate compressed-byte
+fraction fell from 98.4% to 7.27% for nodes and from 100% to 8.48% for ways.
+On four central bbox windows, median warm DuckDB process time fell from
+109.6 ms to 46.7 ms for nodes (2.35x) and from 83.0 ms to 39.3 ms for ways
+(2.11x). That benefit does not justify this first writer as a default: write
+time nearly doubled, RSS rose 2.48x, output grew 6.9%, and 100 extra files
+were created.
+
+Equal Hilbert-key ranges were also a poor load balancer. Only 51 of 64 node
+buckets and 49 of 64 way buckets were nonempty. Nonempty node buckets ranged
+from 1 to 1,421,219 rows (median 217,643); way buckets ranged from 4 to 105,232
+(median 8,483). The overflow lane held 5,425 nodes (0.0437%) and 20 ways
+(0.00273%). Every overflow center was outside the PBF header bbox—none hit the
+size or missing-geometry policy—which usefully exposes that a
+dependency-complete extract can extend beyond its declared extraction bounds.
+
+The follow-up implemented both pieces: an exact-profile node-prefix prescan
+weights 65,536 Hilbert histogram cells by estimated inline bytes, and a global
+owned-row budget feeds a deterministic bounded pool of Arrow/Parquet writers.
+It also exposed a fundamental direct-object-store constraint. Parquet objects
+are immutable; evicting a lane must finish its current object, and it cannot be
+resumed later. On Maine, `64` density-weighted buckets, a `256 MiB` row budget,
+and only `4` active writers produced **792 files** from 841 lane flushes: 792
+opens, 784 evictions, and just 49 reuses. Median file size was 0.51 MB (p90
+1.79 MB, p99 3.60 MB, maximum 3.69 MB), nowhere near the 500 MiB target. The
+run took 25.81 seconds and peaked at 722 MiB RSS. This configuration is an
+explicitly rejected experiment; scaling it to Poland would create thousands
+of tiny immutable objects.
+
+The supported next experiment therefore keeps ordinary Hilbert buckets no
+greater than active writers. For Poland use four density-weighted ranges and
+four writers:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input poland-type-sorted.osm.pbf \
+  --output poland-inline-spatial-density-4 \
+  --output-layout inline-spatial \
+  --spatial-cut-strategy node-density \
+  --spatial-density-bins 65536 \
+  --spatial-buckets 4 \
+  --spatial-active-writers 4 \
+  --spatial-buffer-mb 256 \
+  --profile complete --worker-threads 8
+```
+
+The overflow lane is separate and may cause a small number of final evictions;
+telemetry reports it explicitly. The CLI warns when active writers are fewer
+than ordinary buckets and emits `ordinary_lane_eviction_risk=true`. Supporting
+dozens of logical ranges with few live writers would require a different
+architecture: local chunk spooling followed by compaction, contiguous logical
+ranges grouped into fewer physical output lanes, or a custom resumable Parquet
+row-group/object writer. The earlier machine-readable layout report remains at
+`/tmp/osm-geometry-maine-inline/layout-comparison-point-compact-v3.json` on the
+benchmark host.
+
+A fresh `4/4` Maine canary on the same 13,133,111-row complete input produced
+10 files totaling 574.69 MB: one file for each of four ordinary buckets plus
+one overflow file for both nodes and ways. Overall median file size was 57.56
+MB; ordinary node files were 84.62–88.18 MB and ordinary way files were
+55.38–58.49 MB. The only two evictions were the final overflow-lane opens;
+telemetry recorded 10 opens, 64 reuses, 74 flushes, and 64 capacity flushes.
+The clean warm-cache run took 26.10 seconds / 26.32 CPU-seconds and peaked at
+818 MiB RSS. Its density prescan took 1.83 seconds and consumed 70,718,391
+logical PBF bytes. The 256 MiB approximate retained-row budget peaked four
+bytes below its limit; the sampled Arrow pending, Parquet encoder, and encoded
+row-group high waters were 64.0 MiB, 41.0 MiB, and 31.6 MiB respectively.
+
+`evaluate_inline_layouts.py` exhaustively compared it with the retained
+inline-ID output: all 12,401,341 nodes and 731,770 ways were unique and present,
+with zero missing IDs, WKB changes, or physical-bounds changes. The independent
+sum/XOR fingerprints over every physical column also matched. Four-way node
+density cuts balanced ordinary node buckets to 3.04–3.16 million rows. Median
+4x4-window candidate compressed-byte fractions improved from 98.2% to 22.2%
+for nodes and from 100% to 49.0% for ways—less pruning than 64 logical ranges,
+but without its file explosion.
+
+### Poland-scale results
+
+The regional design was then exercised on the pinned Geofabrik Poland extract
+dated 2026-08-11. The 2,084,492,732-byte PBF contains 240,829,091 nodes,
+33,389,375 ways, and 283,034 relations and declares `Sort.Type_then_ID`. Its
+SHA-256 is
+`05807d33ba64fac97d801b4aa3fcffb24a13464928dc2c2563c39fe6e0b77b80`.
+The complete node/way lanes stop at the first relation group; the raw comparison
+used an exact 2,061,142,213-byte prefix ending after the last way blob.
+
+All Rust rows below use zstd level 3, 64 MiB record batches, at most 100,000
+rows per row group, 500 MiB file targets, and the same geometry rules. These
+are single sequential runs, so the six-second sparse/mmap wall difference is
+not rankable independently of cache and storage order. The output equality and
+large memory/phase differences are much stronger signals.
+
+| complete node/way layout | wall | CPU | max RSS | output | files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| inline ID, sparse node table | 282.29 s | 285.60 s | 8.36 GiB | 12.198 GB | 23 |
+| inline ID, mmap-rank node index | **288.20 s** | **208.71 s** | **3.84 GiB** | 12.198 GB | 23 |
+| inline spatial, density `4/4`, mmap-rank | 540.97 s | 527.32 s | 4.19 GiB | 12.561 GB | 30 |
+| raw Parquet + narrow sidecar, sparse | **241.30 s** | 336.80 s | 8.34 GiB | **10.978 GB** | 29 |
+
+The sparse and mmap-rank inline-ID roots contain 23 pairwise byte-identical
+Parquet files. Mmap-rank cut peak RSS by 54% and CPU by 27% while total wall
+was effectively tied. Its 53 occupied ID shards were 3,816,600,872 logical
+bytes and 3,526,049,792 allocated bytes. Index construction was faster
+(104.01 versus 166.97 seconds), while random way lookup was slower (184.08
+versus 114.97 seconds). This is the clearest result of the Poland run:
+**mmap-rank is the preferred regional node backend**, subject to measuring its
+page-fault behavior on the target NVMe/device.
+
+Raw plus sidecar remains the fastest write-only lane, but it reads the PBF
+twice and does not include the later join/materialization. Against the same
+sparse node backend, inline ID was 17% slower in wall time but used 15% less
+CPU, had nearly identical peak memory, emitted six fewer files, and carried
+the public geometry and way bbox in one directly usable dataset. Its 11.1%
+size premium is largely the physical way covering and different column
+grouping. This makes inline ID the stronger architecture even though its
+current ordered writer is not yet the fastest implementation.
+
+The density-weighted spatial run used exactly the supported four-bucket/four-
+writer configuration above. The 33.22-second node-prefix histogram prescan
+selected four nonempty cuts. Ordinary node buckets held 59.93–60.34 million
+rows and way buckets 8.05–8.58 million rows, so the density proxy balanced both
+types reasonably well. Only 28,015 nodes and 484 ways entered the overflow
+lane. The global 256 MiB retained-row budget was reached without exceeding
+it; writer telemetry reported 10 opens, 1,482 reuses, two overflow-induced
+evictions, and 30 final objects.
+
+`evaluate_inline_layouts.py --correctness-mode scalable` independently scanned
+both Poland roots. Per-type sum/XOR fingerprints matched for every physical
+column, ID, keyed WKB, and keyed bbox. The exact deterministic sample then
+compared 100,615 nodes and 99,659 ways with zero missing IDs, duplicate sampled
+IDs, raw-column changes, WKB changes, or bbox changes. This is bounded strong
+evidence rather than an exhaustive 274-million-row keyed proof; global
+uniqueness and hash collisions remain the explicit limitations of scalable
+mode.
+
+Across the fixed 4x4 grid, median candidate compressed-byte fractions fell
+from 99.2% to 13.6% for nodes and from 100% to 19.3% for ways. Three warm
+DuckDB repetitions on each of four central windows reduced median process
+time from 1.509 to 0.549 seconds for nodes (2.75x) and from 1.011 to 0.374
+seconds for ways (2.70x). That read benefit cost 88% more write wall time,
+153% more CPU, 9% more peak RSS, 3.0% more output bytes, and seven extra files
+than mmap inline ID. Four-lane spatial is therefore a viable optional
+read-optimized product, not the default write path. The 64-lane direct-object-
+store design remains rejected.
+
+The same run also measured two non-apples-to-apples reference lanes. QuackOSM
+0.18.1 at commit `70220ab` emitted its normal tagged-feature product: 43,482,364
+rows in 309.46 seconds, using 1,972.36 CPU-seconds and 16.98 GiB RSS. Its one
+5.039 GB GeoParquet file contains 10,276,347 Points, 8,968,216 LineStrings,
+24,237,758 Polygon/MultiPolygon relation-or-way rows, and 43 geometry
+collections. After out-of-memory exceptions it reduced way grouping first to
+16 million and then to 4 million rows per group. This demonstrates a capable
+product extractor, not complete OSM-row or sidecar parity; its GeoParquet
+footer also retains upper-case geometry type spellings.
+
+Finally, a relation-complete Poland extract from the 2026-08-03 local planet
+was processed with `overture-base@ddb5b13b`, mmap-rank, and the experimental
+pure-Rust relation backend. It emitted 5,580,918 nodes, 8,641,307 ways, and
+97,904 relations in 134.61 seconds / 133.98 CPU-seconds, peaked at 4.42 GiB,
+and wrote 2.438 GB in six files. Relations were 90,400 Polygons, 7,485
+MultiPolygons, and 19 nulls; 418,444 unique direct member ways were retained
+and 140 nested relation members were intentionally ignored at depth zero.
+This is a different-date, dependency-complete Base workload and should not be
+combined numerically with the Geofabrik complete-row lanes. Its topology
+engine remains the measured non-JTS-exact `i_overlay` experiment described
+below.
+
+The Poland artifacts and machine-readable reports are under
+`/tmp/osm-geometry-poland-260811` on the benchmark host. In particular,
+`results/inline-spatial-comparison-timed.json` contains the fingerprints,
+sample comparison, row-group pruning, resource telemetry, and per-window
+profiles.
+
+A relation-ready inline-ID smoke test used the corrected eight-worker Base
+topology build on `maine-smart.osm.pbf`. It emitted 93,977 nodes, 176,323 ways,
+and 6,768 relations (one null), with no public `relation_way` partition. Exact
+`(id, WKB)` comparison against the corresponding sidecar build found zero
+missing, extra, or changed values for all three public types. The inline run
+took 17.84 seconds wall / 29.83 CPU-seconds and 617 MiB maximum RSS. Its
+134.69 MB output was smaller than the prior four-sidecar set's 147.18 MB even
+while carrying raw columns, because it did not publish the 33.00 MB temporary
+relation-member LineString artifact. The retained raw relation rows include
+the complete original member list, not only the topology-selected direct ways.
+
+A relation-ready `osmium extract --strategy smart --option
+types=multipolygon,boundary` lane contained 13,444,893 nodes, 743,734 ways,
+10,982 relations, and ran through the current nodes+ways Rust path in 8.04
+seconds. Its 8,322 Overture-eligible relations reference only 47,306 unique
+ways (3.47 million node-ref occurrences), which strengthens the case for a
+selective relation-member line store rather than retaining every way geometry.
+Completing `type=boundary` relations also pulls some very large members outside
+Maine, so this is a dependency-complete Maine workload rather than a strictly
+spatially clipped output corpus.
+
+The baked-in Base profile was subsequently measured on that same
+relation-ready input. The extract is only 103.7 MB, so its dependency prescan
+reads the whole file rather than exercising the planet tail-range shortcut.
+Both rows below are same-build, warm-cache, serial Rust runs with a 1 GiB node
+index budget; `complete` reads the PBF once and `overture-base` reads it twice.
+
+| Rust profile | public node rows | public way rows | relation-way rows | wall | CPU | max RSS | output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| complete | 13,444,893 | 743,734 | 0 | 7.70 s | 7.79 s | 740 MiB | 354.44 MB |
+| overture-base@ddb5b13b | 93,977 | 176,323 | 35,455 | **5.98 s** | **6.00 s** | **504 MiB** | **110.71 MB** |
+
+The Base run selected 6,768 relation roots, ignored four nested relation
+members at depth zero, and resolved every one of its 35,455 unique direct
+member ways. Its public ways were 74,251 LineStrings and 102,072 Polygons; the
+relation-way partition contained only LineStrings. It performed 8.03 million
+node lookups instead of 14.36 million. Despite the additional 1.05-second
+prescan, it was 22% faster overall and wrote 69% fewer bytes. The full packed
+node index remains 256 MiB in both profiles, which is the next memory target.
+
+The experimental relation topology stage was then run on the same workload.
+The serial run took 29.26 seconds wall / 28.99 CPU-seconds and 511 MiB maximum
+RSS; 22.93 seconds were relation topology. The eight-worker run took 17.25
+seconds wall / 29.17 CPU-seconds and 557 MiB maximum RSS; 11.20 seconds were
+relation topology. Its four sidecar files had exactly the same SHA-256 hashes
+as the serial run. A post-winding-fix serial/eight-worker rerun also produced
+four pairwise-identical SHA-256 hashes (the relation hash changed, as expected,
+from reversing the affected holes). Regenerating the same input after that
+guard took 17.33 seconds wall / 29.24 CPU-seconds and 576 MiB maximum RSS;
+11.23 seconds were relation topology, and the output was 147.18 MB. The
+relation mmap store used 20.49 MB of scratch and was removed normally. The
+output contains 6,768 relation rows: one null, 5,702 Polygons, and 1,065
+MultiPolygons. Gulf of Maine relation 13,663,366 was the dominant straggler at
+7.72 seconds in the corrected eight-worker run.
+
+For independent topology comparison, a dependency-complete 24,036,167-byte
+PBF contains 3,321,566 nodes, 47,306 ways, and all 8,322
+`type=boundary|multipolygon` relations. The Sedona oracle builds all 8,322;
+`validate_relations.py --reference-superset` then checks only the 6,768 Rust
+candidate IDs and reports the remaining 1,554 as a selection-policy
+diagnostic. A candidate-ID DuckDB comparison against Sedona 1.9.0/JTS 1.20.0
+found zero candidate IDs absent from the reference and zero null, exact-type,
+malformed-WKB, validity, or component-count mismatches. Both sides agreed on
+the single null. Strict `ST_Equals` differed for 176 non-null rows: 144
+Polygons and 32 MultiPolygons.
+The raw-WKB winding gate also found 11 strictly counterclockwise interior
+rings across eight otherwise valid Rust relations (including three holes in
+relation 331,880), while Sedona had none. `IntOverlayOptions::ogc()` documents
+CCW exteriors and CW holes, but `i_overlay` 8.0.0 did not uphold that contract
+for these complex outputs. The backend now enforces every final contour with
+an overflow-safe E7 `i128` shoelace sum before both stats and serialization;
+zero-area output contours are rejected. This changes only ring traversal and
+WKB bytes for those eight relations, not their topology or geometry type.
+A fixed-build Maine regeneration confirmed that claim: exactly eight relation
+WKB values changed (IDs 331880, 2176999, 17483766, 18020945, 18321246,
+18565840, 18960789, and 21078653), with zero old-versus-fixed `ST_Equals`,
+type, or null-state changes. The validator then reported zero non-CCW
+exteriors, zero non-CW interiors, and zero zero-area interiors on all 6,768
+candidate rows; the independently measured 176 Sedona topology differences
+were unchanged.
+Of those, 175 differed in point count, consistent with different noding and
+collinear-vertex retention between integer `i_overlay` and JTS. The combined
+two-sided difference area summed to 6.562382e-11 square degrees and was at
+most 5.958364e-11 for one row; 172 of 176 were at or below 1e-15. Reducing
+only the final Sedona result to an E7 grid left 175 mismatches; reducing both
+results with the same GEOS operation left 174. Output quantization therefore
+does not close the overlay-engine gap. This is a measured semantic gap, not an
+exact-JTS claim. Mismatch frequency rose with relation member count and
+included both relations with more than 700 members.
+
+The bounded relation validator first caught 11 misoriented holes in eight Rust
+relations; the final contour-orientation fix removed all of them. Its final
+exhaustive run took 32.40 seconds wall, peaked at approximately 1.27 GiB RSS,
+and used no material spill under an 8 GB limit. Coverage, nulls, physical and
+geometry types, malformed/empty/Z/M state, validity, component/ring counts,
+and exterior/interior/zero-area winding gates were all clean. The only hard
+failure was the known 176-row `ST_Equals` gap. The final machine-readable
+report and timing record are `/tmp/osm-maine-validator-winding-v3.json` and
+`/tmp/osm-maine-validator-winding-v3.time` on the benchmark host.
+
+Running the same 8,322-row geometry SQL against raw Parquet with Sedona 1.6.1
+/ Spark 3.5.9 / JTS 1.19.0 took 7:13 wall. The source checkout declares Spark
+3.5.0; 3.5.9 was the cached local patch release used for this run. The child
+JVM was observed at 6.30 GiB RSS during the large-boundary straggler;
+`/usr/bin/time`
+reported only the 65 MiB Python launcher and is not a valid JVM peak. Its
+result and the Sedona 1.9.0 / JTS 1.20.0 result had zero ID, null, type,
+validity, component-count, point-count, area, WKT, reserialized-WKB, or
+topology differences. The 176 Rust differences are therefore unchanged
+against the source-pinned engine profile.
+
+QuackOSM 0.18.1 at commit `70220ab` was also measured on the same primary PBF,
+but it is a separate product lane, not an apples-to-apples sidecar competitor.
+After its metadata-tag exclusions it emitted 1,358,625 tagged features with
+tags—649,208 Points, 357,276 LineStrings, and 352,141 Polygons—in 11.19 seconds,
+using 32.75 CPU-seconds, 1,980 MiB RSS, 477.5 MB peak scratch, and a 183.62 MB
+output. It intentionally omitted 11,752,133 nodes and 22,353 ways. Its footer
+also uses upper-case geometry type names, which do not match GeoParquet's
+case-sensitive spellings.
+
+### DuckDB source modes
+
+The benchmark wrapper uses two direct PBF scans:
+
+```bash
+bench/geometry/duckdb_generate.py \
+  --pbf extract.osm.pbf \
+  --output geometry-sidecar \
+  --threads 8 \
+  --memory-limit 24GB \
+  --temp-directory /fast-scratch/duckdb
+```
+
+To measure the proposed post-transcode sidecar path instead:
+
+```bash
+bench/geometry/duckdb_generate.py \
+  --parquet raw-parquet-root \
+  --output geometry-sidecar \
+  --threads 8 \
+  --memory-limit 24GB \
+  --temp-directory /fast-scratch/duckdb
+```
+
+The latter scans the existing node and way Parquet partitions once each. It
+does not merge geometry back into the wide rows; that join can remain a query
+or a later controlled rewrite.
+
+The generator writes optional phase telemetry to `BENCH_PHASES_JSON`. The
+way scan, join, coordinate assembly, geometry encoding, and Parquet write are
+fused, so their times are not falsely presented as additive sub-phases.
+
+## Equality policy
+
+`ST_Equals` is a diagnostic, not the correctness definition:
+
+- a reversed LineString is topologically equal but changes OSM direction;
+- extra repeated or collinear vertices can be topologically equal;
+- a Polygon and a one-part MultiPolygon can be topologically equal;
+- `ST_Distance = 0` can hold for the wrong geometry type.
+
+`validate_geometry.py` therefore checks, in order: GeoParquet metadata, unique
+IDs and row coverage, null/malformed/empty state, exact 2D geometry type,
+validity and structure, point count, and type-aware coordinates. LineStrings
+are compared point-by-point in their original order. Polygon exterior rings
+are cyclically aligned at their lexicographically smallest E7 vertex before
+pointwise comparison, avoiding unstable start choices under a coordinate
+tolerance; valid-ring CCW orientation is gated separately. Invalid-ring order
+is diagnostic-only. Reserialized WKB, normalized WKB, and topological equality
+are reported separately as diagnostics.
+
+Use the full comparison on fixtures and extracts. A planet run needs a
+deterministic sampled row join plus global type/count/fingerprint checks; a
+full DuckDB comparison itself has a large spill surface. That sampled/global
+mode is not implemented here: the validator defaults to refusing more than
+five million rows per side. `--allow-large` is only an explicit escape hatch
+for a deliberately provisioned full join; `--memory-limit` and
+`--temp-directory` bound its DuckDB resources.
+
+## Sidecar viability and the planet-scale question
+
+The sidecar is a sound **data boundary**. It is narrow, independently
+replaceable, direct-to-S3 friendly, and avoids rewriting roughly 193 GB of
+current raw Parquet just to iterate on geometry. It does not solve the hard
+part: every way still needs random access to the global node coordinate set.
+
+It also postpones rather than abolishes a physical merge. Parquet files are
+immutable, so adding the column later means rewriting the wide files. For an
+extract, DuckDB can expose a joined view or `COPY` the join directly to S3.
+For a planet, do not ask one generic query to hash-join both complete datasets
+under a 256 GB ceiling. Keep node and way partitions separate and, if a merged
+artifact becomes necessary, repartition both sides by the same deterministic
+ID bucket and stream one bounded bucket at a time from S3 to S3. GeoParquet
+metadata must be generated again on those merged files; it is not safely
+inherited through an arbitrary query.
+
+That makes the sidecar an excellent experimental and optional-consumer shape,
+but probably not the final write path if every downstream row eventually
+requires geometry. Once semantics and indexing are settled, emitting geometry
+inline from the purpose-built converter avoids storing duplicate IDs and
+paying for a later wide-table rewrite. Node Point WKB alone is 21 bytes per
+row, or 226.4 GB before Parquet compression for this planet, so a permanent
+second dataset is not free.
+
+The local 2026-08-03 planet used by the existing benchmark makes the choices
+concrete:
+
+| Item | Value |
+| --- | ---: |
+| PBF | 94,197,298,196 bytes |
+| nodes | 10,779,418,287 |
+| ways | 1,208,776,747 |
+| maximum node ID | 14,069,411,737 |
+| node-ID occupancy | 76.616% |
+| dense packed coordinate index (`8 * (max_id + 1)`) | 112.555 GB |
+| presence/rank + packed coordinates estimate | 88.214 GB |
+| sorted `(id, coordinate)` pairs | 172.471 GB |
+
+A normal hash map is not credible here: the 16-byte key/value payload alone
+is 172 GB. A tightly packed 87.5%-load open-address table is about 209 GB;
+std/hashbrown's likely next-power-of-two allocation is roughly 292 GB before
+the rest of the process, beyond a 256 GB task-memory ceiling. DuckDB is much
+better than that as an experiment, but its generic relational plan still has
+a difficult planet shape:
+
+- `ST_ReadOSM` does not push down the node/way kind filter, so the direct mode
+  parses the 94.2 GB PBF twice;
+- an uncompressed `(id, lat, lon)` node stage is 258.7 GB before hash/spill
+  overhead;
+- exploding each way ref creates at least `(way_id, node_id, ordinal)` and
+  then coordinates, roughly 24 to 40 bytes per ref before hash/sort overhead;
+- direct S3 input/output does not replace the local random-access spill area.
+
+So the current recommendation is precise rather than a generic “single node
+bad”:
+
+1. **Do not build the planet production path as this DuckDB sidecar join.**
+   Keep it as the executable oracle and extract-scale baseline.
+2. **Do keep the sidecar contract.** It isolates geometry work and can be
+   joined at query time or merged later without coupling the experiment to a
+   wide-table rewrite.
+3. **Benchmark a purpose-built Rust single-host path before choosing a
+   distributed shuffle.** The planet is explicitly sorted by type then ID.
+   A phase-aware reader can consume nodes, freeze a packed local index at the
+   node/way boundary, then continue through ways in one physical PBF read.
+   Node Points and way geometries can still stream straight to S3; only the
+   89–113 GB coordinate index needs local NVMe/scratch.
+
+The initial 88.214 GB rank estimate assumed 8 bytes per present coordinate, a
+one-bit-per-ID presence vector, and one 64-bit cumulative rank sample per 512
+IDs. The implemented format instead uses fixed `2^28`-ID shard files, a 4 KiB
+header, one presence bit per ID, one little-endian `u32` rank prefix per 512
+IDs, and packed 8-byte coordinates. It can be measured without writing Point
+GeoParquet:
+
+```bash
+target/release/osm-pbf-geometry \
+  --input planet.osm.pbf \
+  --node-backend mmap-rank \
+  --node-scratch-dir /fast-local-nvme/osm-node-rank \
+  --node-scratch-limit-gb 128 \
+  --node-index-report-only
+```
+
+On the local 2026-08-03 planet, the final implementation indexed all
+10,779,418,287 nodes in 855.80 seconds (14m16s), used 88,125,314,440 logical
+bytes (82.073 GiB) across 53 occupied shards, and peaked at 112.4 MiB RSS.
+`/usr/bin/time` recorded 640.36 user seconds, 35.76 system seconds, and 88.10 GB
+of filesystem writes. The unique run child was removed automatically after
+telemetry; `--keep-node-index` instead leaves a completion-marked index that
+can be reopened read-only. This validates the size and memory model. The
+remaining planet-scale uncertainty is cold random way lookup throughput, not
+whether the index fits the 128 GiB scratch envelope.
+
+The backend is intentionally not the regional default. Maine's globally
+sparse node IDs touched all 53 current planet ID shards, so its same-output
+Base run used 2.00 GB scratch and 1.32 GiB RSS versus the sparse backend's
+256 MiB table and 504 MiB RSS. It nevertheless produced byte-identical node,
+way, and relation-way Parquet and completed in 5.30 seconds versus 5.98
+seconds. Fixed ID shards are the planet layout; the packed hash remains the
+right extract layout.
+
+That specialized path avoids global ref explosion and regrouping: it keeps a
+way's refs nested, performs 8-byte coordinate lookups, builds WKB immediately,
+and writes the row. Its real uncertainty is page-cache behavior during random
+way lookups when the index is larger than RAM—not geometry arithmetic.
+
+The measurements that decide dense versus rank-compressed versus distributed
+are:
+
+- full-planet index build wall/CPU, allocated bytes, writeback stalls;
+- a captured way-ref lookup trace, cold and warm, including unique pages and
+  device read/IOPS, with original order versus per-block sort/dedup;
+- end-to-end PBF bytes read, refs/s, WKB bytes, peak RSS, scratch peak and
+  spill reads/writes;
+- local-index-on-separate-NVMe versus same-device output, plus direct-S3
+  output;
+- correctness gates from this validator before ranking any timing.
+
+The existing 256 GB Fargate task-memory ceiling is therefore a deployment
+constraint, not proof that a fast single-host tool is impossible. The local
+index is disk/scratch, not equivalent RSS: available Fargate ephemeral storage
+and safety margin must be checked separately. A dense mmap/file-backed index
+is about 105 GiB on this planet and a rank-packed design about 82 GiB; both
+warrant a real trace benchmark on suitable NVMe before infrastructure or
+architecture is chosen.
+
+## Other reference implementations
+
+- **Osmium:** excellent for node-location indexing and raw geometry checks.
+  `osmium export` is not automatically one row per OSM element: a tagged
+  closed way may emit both its LineString and a separate area MultiPolygon.
+  Use `-n` to retain untagged objects and an explicit mutually-exclusive
+  export config before treating it as a row-level reference. The checked-in
+  `osmium-overture-way-rules.json` makes the area/line rules mutually
+  exclusive:
+
+  ```bash
+  osmium export -n -e \
+    -c bench/geometry/osmium-overture-way-rules.json \
+    -f geojsonseq -o osmium.geojsonseq extract.osm.pbf
+  ```
+
+  Even with those rules it is not an exact Overture oracle: Osmium represents
+  closed way areas as MultiPolygon, omits the fixture's partially resolved way
+  instead of shortening it, and omits invalid/degenerate geometries (unless
+  `-e`/`-E` is used to surface/stop on the error).
+- **QuackOSM 0.17.1/0.18.1:** rounds to seven decimals, resolves ordered refs,
+  removes repeats, and produces Polygon for a closed building. Its feature
+  filtering and polygon-rule JSON differ from Overture, so coverage/type
+  differences can be intentional. On this fixture it omitted every untagged
+  node/way, treated `boundary=place` and `leisure=track` as Polygon, and made
+  the self-crossing way a valid MultiPolygon. It also wrote upper-case
+  `geometry_types` names, which are not the case-sensitive GeoParquet
+  spellings.
+- **DuckDB spatial:** useful both as the generator prototype and as a WKB/
+  metadata inspection engine. Version 1.5.5 currently writes GeoParquet 1.0.0
+  metadata with WKB, exact title-case types, and file bbox; omitted CRS
+  correctly defaults to OGC:CRS84 (`x=longitude`, `y=latitude`).
+- **Sedona:** `bench/tools/sedona-geometry.sh` is the executable reference for
+  the pinned Overture rules and writes its geometry column with Sedona's
+  GeoParquet writer. Its CRS and covering options make the physical output
+  conform to the common two-column sidecar contract above.
