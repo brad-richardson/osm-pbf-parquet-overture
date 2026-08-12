@@ -228,6 +228,140 @@ fn geometry_way_block() -> Vec<u8> {
         .expect("failed to encode way PrimitiveBlock")
 }
 
+/// Writes a relation-topology fixture large enough for the determinism test to
+/// mean something.
+///
+/// The two-relation fixture it complements cannot fail: with
+/// `RELATION_TOPOLOGY_CHUNK_RELATIONS = 256` there is exactly one chunk, so
+/// chunk ordering is unobservable, and the `relation_index % 4096` writer cycle
+/// never fires. It passes against an implementation that reverses chunk order
+/// or drops every chunk after the first.
+///
+/// This builds `relations` independent squares -- four nodes and four edge ways
+/// each -- with one multipolygon relation per square, so ring assembly does real
+/// work per relation and the run crosses many chunk boundaries and several
+/// writer cycles.
+pub fn write_large_relation_topology_pbf(label: &str, relations: i64) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
+    let file = File::create(&path).expect("failed to create fixture");
+    let mut out = BufWriter::new(file);
+
+    write_blob(&mut out, "OSMHeader", header_block());
+    let per_block = 500i64;
+    let mut start = 0i64;
+    while start < relations {
+        let end = (start + per_block).min(relations);
+        write_blob(&mut out, "OSMData", square_node_block(start, end));
+        start = end;
+    }
+    let mut start = 0i64;
+    while start < relations {
+        let end = (start + per_block).min(relations);
+        write_blob(&mut out, "OSMData", square_way_block(start, end));
+        start = end;
+    }
+    let mut start = 0i64;
+    while start < relations {
+        let end = (start + per_block).min(relations);
+        write_blob(&mut out, "OSMData", square_relation_block(start, end));
+        start = end;
+    }
+    out.flush().expect("failed to flush fixture");
+    path
+}
+
+/// Four corner nodes per square, laid out on a grid so every relation has a
+/// distinct geometry rather than a repeated one.
+fn square_node_block(first: i64, end: i64) -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for square in first..end {
+        let base = square * 4 + 1;
+        let lon = (square % 1_000) * 20_000;
+        let lat = (square / 1_000) * 20_000;
+        for (offset, (dx, dy)) in [(0, 0), (10_000, 0), (10_000, 10_000), (0, 10_000)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut node = osmformat::Node::new();
+            node.set_id(base + offset as i64);
+            node.set_lon(lon + dx);
+            node.set_lat(lat + dy);
+            group.nodes.push(node);
+        }
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.push(Vec::new().into());
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block.set_granularity(100);
+    block
+        .write_to_bytes()
+        .expect("failed to encode square node block")
+}
+
+/// The four edges of each square, as two-node ways. Refs are delta encoded.
+fn square_way_block(first: i64, end: i64) -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for square in first..end {
+        let base = square * 4 + 1;
+        let way_base = square * 4 + 10;
+        for edge in 0..4i64 {
+            let mut way = osmformat::Way::new();
+            way.set_id(way_base + edge);
+            if edge == 3 {
+                // Closes the ring: last corner back to the first.
+                way.refs.extend([base + 3, -3]);
+            } else {
+                way.refs.extend([base + edge, 1]);
+            }
+            group.ways.push(way);
+        }
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    stringtable.s.push(Vec::new().into());
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode square way block")
+}
+
+/// One `type=multipolygon` relation per square, over that square's four edges.
+fn square_relation_block(first: i64, end: i64) -> Vec<u8> {
+    let mut group = osmformat::PrimitiveGroup::new();
+    for square in first..end {
+        let way_base = square * 4 + 10;
+        let mut relation = osmformat::Relation::new();
+        relation.set_id(1_000 + square);
+        relation.keys.extend([1, 3]);
+        relation.vals.extend([2, 4]);
+        relation.memids.extend([way_base, 1, 1, 1]);
+        relation.types.extend([
+            EnumOrUnknown::new(MemberType::WAY),
+            EnumOrUnknown::new(MemberType::WAY),
+            EnumOrUnknown::new(MemberType::WAY),
+            EnumOrUnknown::new(MemberType::WAY),
+        ]);
+        relation.roles_sid.extend([5, 5, 5, 5]);
+        group.relations.push(relation);
+    }
+
+    let mut stringtable = osmformat::StringTable::new();
+    for value in ["", "type", "multipolygon", "natural", "water", "outer"] {
+        stringtable.s.push(value.as_bytes().to_vec().into());
+    }
+    let mut block = osmformat::PrimitiveBlock::new();
+    block.stringtable = protobuf::MessageField::some(stringtable);
+    block.primitivegroup.push(group);
+    block
+        .write_to_bytes()
+        .expect("failed to encode square relation block")
+}
+
 fn relation_topology_node_block() -> Vec<u8> {
     let mut group = osmformat::PrimitiveGroup::new();
     for (id, lon, lat) in [

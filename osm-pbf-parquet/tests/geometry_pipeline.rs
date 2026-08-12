@@ -78,7 +78,10 @@ fn run_relation_topology_layout(
     if telemetry.exists() {
         std::fs::remove_file(telemetry).expect("failed to clear topology telemetry");
     }
+    let stats_path = telemetry.with_extension("stats.txt");
+    let stats_file = std::fs::File::create(&stats_path).expect("failed to create stats capture");
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
+        .stdout(stats_file)
         .arg("--input")
         .arg(input)
         .arg("--output")
@@ -94,8 +97,10 @@ fn run_relation_topology_layout(
         .arg("1")
         .arg("--worker-threads")
         .arg(worker_threads.to_string())
+        // Sized for the 40,000-node fixture. The previous 1 MB was sized for a
+        // four-node fixture and is not itself under test here.
         .arg("--node-memory-mb")
-        .arg("1")
+        .arg("64")
         .env("BENCH_PHASES_JSON", telemetry)
         .status()
         .expect("failed to run relation topology")
@@ -633,7 +638,12 @@ fn output_bytes_do_not_depend_on_concurrency() {
 
 #[test]
 fn relation_topology_output_bytes_do_not_depend_on_workers() {
-    let input = common::write_relation_topology_pbf("geometry-determinism-relation-input");
+    // 10,000 relations: 39 chunk boundaries at RELATION_TOPOLOGY_CHUNK_RELATIONS
+    // = 256, and two writer cycles at relation_index % 4096. The two-relation
+    // fixture crossed neither, so it passed against an implementation that
+    // reversed chunk order or dropped every chunk after the first.
+    let input =
+        common::write_large_relation_topology_pbf("geometry-determinism-relation-input", 10_000);
     let serial = output_dir("geometry-determinism-relation-serial");
     let parallel = output_dir("geometry-determinism-relation-parallel");
     let serial_scratch = output_dir("geometry-determinism-relation-scratch-serial");
@@ -649,4 +659,42 @@ fn relation_topology_output_bytes_do_not_depend_on_workers() {
             .success()
     );
     assert_same_bytes(&serial, &parallel, "relation topology");
+
+    // WHAT THIS TEST CAN AND CANNOT CATCH. It compares one run against another,
+    // so both legs execute the same code: a *deterministic* defect corrupts both
+    // identically and the comparison still succeeds. Verified -- replacing
+    // `chunks` with `rchunks`, which reverses relation output order outright,
+    // passes. Only *concurrency-dependent* defects are in scope, and those it
+    // does catch: collecting chunk results in completion order instead of
+    // indexed order fails here.
+    //
+    // Catching deterministic reordering needs a different instrument: a golden
+    // output, or an assertion that relation IDs ascend in the written file.
+    //
+    // Non-vacuity witnesses: without these the test silently degrades the next
+    // time the fixture or the chunk size changes.
+    let emitted = relations_emitted(&serial_telemetry);
+    assert!(
+        emitted > 4_096,
+        "fixture emitted {emitted} relations; it must exceed the 256-relation chunk \
+         size and the 4096-relation writer cycle for this test to mean anything"
+    );
+}
+
+/// Reads `emitted_relations` out of the captured run statistics.
+///
+/// The BENCH_PHASES_JSON telemetry records configuration, not results, so the
+/// witness has to come from the stats the run prints on stdout.
+fn relations_emitted(telemetry: &Path) -> u64 {
+    let stats_path = telemetry.with_extension("stats.txt");
+    let text = std::fs::read_to_string(&stats_path).expect("failed to read captured stats");
+    let marker = "emitted_relations: ";
+    let start = text.find(marker).expect("stats lack emitted_relations") + marker.len();
+    text[start..]
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .expect("emitted_relations is not a number")
+        .parse()
+        .expect("emitted_relations is not a number")
 }
