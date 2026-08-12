@@ -559,6 +559,9 @@ struct GeometryBlockState<'a> {
     resolved: &'a mut Vec<Option<CoordinateE7>>,
     /// One entry per way in the block, in element order.
     prepared_ways: &'a mut Vec<PreparedWay>,
+    /// Pool the way fan-out runs on. Sized by `--worker-threads` so a
+    /// CPU-limited container is not oversubscribed by rayon's global pool.
+    way_pool: Option<&'a rayon::ThreadPool>,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<GeometryOutputWriter>,
     way_writer: &'a mut GeometryOutputWriter,
@@ -746,6 +749,25 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     let mut resolve_refs: Vec<i64> = Vec::new();
     let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
     let mut prepared_ways: Vec<PreparedWay> = Vec::new();
+    // rayon's global pool ignores `--worker-threads`, so build an explicitly
+    // sized one for the way phase, matching what the relation topology path
+    // already does. Output is byte-identical at any width; this only bounds how
+    // much of the machine the run takes.
+    let way_pool = if args.parallel_way_resolve {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(args.get_worker_threads())
+                .thread_name(|index| format!("way-resolve-{index}"))
+                .build()
+                .map_err(|error| {
+                    OsmPbfParquetError::InvalidArgument(format!(
+                        "could not create way resolve pool: {error}"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -778,6 +800,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                         resolve_refs: &mut resolve_refs,
                         resolved: &mut resolved,
                         prepared_ways: &mut prepared_ways,
+                        way_pool: way_pool.as_ref(),
                         node_store: node_store.as_mut(),
                         node_writer: &mut node_writer,
                         way_writer: &mut way_writer,
@@ -1379,6 +1402,7 @@ async fn process_geometry_block(
         resolve_refs,
         resolved,
         prepared_ways,
+        way_pool,
         node_store,
         node_writer,
         way_writer,
@@ -1453,6 +1477,10 @@ async fn process_geometry_block(
         resolved.clear();
         resolved.resize(resolve_refs.len(), None);
         let store: &dyn NodeLocationStore = &*node_store;
+        let pool = way_pool.expect("way pool is built whenever parallel resolve is enabled");
+        // Both fan-outs share one `install` so the block makes a single
+        // transition onto the pool rather than two.
+        pool.install(|| {
         resolve_refs
             .par_iter()
             .zip(resolved.par_iter_mut())
@@ -1497,6 +1525,7 @@ async fn process_geometry_block(
                     (false, _) => prepared.points = points,
                 }
             });
+        });
     }
     // Ordinal of the current way within `prepared_ways`. Advances for every way
     // seen, emitted or not, so it stays aligned with element order.
