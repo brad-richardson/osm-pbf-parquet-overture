@@ -570,29 +570,6 @@ def create_view(
     if "id" not in columns or "geometry" not in columns:
         raise ValueError(f"{name} must contain id and geometry columns")
     geometry_type = columns["geometry"].upper()
-    if geometry_type.startswith("GEOMETRY"):
-        con.execute(f"""
-            CREATE TEMP TABLE {name}_raw AS
-            SELECT
-                row_number() OVER () AS _row_key,
-                id,
-                ST_AsWKB(geometry) AS geometry,
-                geometry IS NULL AS raw_null,
-                geometry IS NOT NULL AS valid_wkb,
-                geometry AS geom
-            FROM {source}
-        """)
-        con.execute(f"""
-            CREATE TEMP VIEW {name} AS
-            SELECT
-                id,
-                geometry,
-                raw_null,
-                false AS malformed,
-                geom
-            FROM {name}_raw
-        """)
-        return
     if geometry_type not in {"BLOB", "BYTEA", "BINARY"}:
         raise ValueError(
             f"{name}.geometry has unsupported DuckDB type {columns['geometry']}; "
@@ -708,15 +685,6 @@ def create_structure_table(con: duckdb.DuckDBPyConnection, side: str) -> None:
         FROM {side}_structure_raw
     """)
     con.execute(f"DROP TABLE {side}_structure_raw")
-    con.execute(f"""
-        CREATE TEMP VIEW {side}_orientation AS
-        SELECT
-            id,
-            non_ccw_exteriors,
-            non_cw_interiors,
-            zero_area_interiors
-        FROM {side}_structure
-    """)
 
 
 def duplicate_result(
@@ -726,6 +694,7 @@ def duplicate_result(
     null_id_candidate: int,
     null_id_reference: int,
     max_examples: int,
+    reference_superset: bool,
 ) -> dict[str, Any]:
     examples: list[dict[str, Any]] = []
     for side in ("candidate", "reference"):
@@ -758,6 +727,11 @@ def duplicate_result(
         "type_matrix": [],
         "examples": examples[:max_examples],
         "comparison_skipped": "IDs must be unique and non-null before joining",
+        # Both exit paths must emit the same JSON keys so report consumers can
+        # read one schema regardless of which path produced the report.
+        "coverage_mode": (
+            "candidate_subset_of_reference" if reference_superset else "exact"
+        ),
     }
 
 
@@ -852,6 +826,7 @@ def compare_relations(
             null_id_candidate,
             null_id_reference,
             max_examples,
+            reference_superset,
         )
 
     for side in ("candidate", "reference"):
@@ -978,8 +953,6 @@ def compare_relations(
             "null_id_reference": null_id_reference,
         }
     )
-    metrics["reference_only"] = metrics["missing_candidate"]
-    metrics["candidate_without_reference"] = metrics["extra_candidate"]
 
     for side in ("candidate", "reference"):
         metrics[f"null_{side}_geometry"] = scalar(
@@ -995,31 +968,31 @@ def compare_relations(
         metrics[f"non_ccw_exteriors_{side}"] = scalar(
             con,
             f"SELECT coalesce(sum(non_ccw_exteriors), 0) "
-            f"FROM {side}_orientation",
+            f"FROM {side}_structure",
         )
         metrics[f"relations_with_non_ccw_exteriors_{side}"] = scalar(
             con,
-            f"SELECT count(*) FROM {side}_orientation "
+            f"SELECT count(*) FROM {side}_structure "
             "WHERE non_ccw_exteriors > 0",
         )
         metrics[f"non_cw_interiors_{side}"] = scalar(
             con,
             f"SELECT coalesce(sum(non_cw_interiors), 0) "
-            f"FROM {side}_orientation",
+            f"FROM {side}_structure",
         )
         metrics[f"relations_with_non_cw_interiors_{side}"] = scalar(
             con,
-            f"SELECT count(*) FROM {side}_orientation "
+            f"SELECT count(*) FROM {side}_structure "
             "WHERE non_cw_interiors > 0",
         )
         metrics[f"zero_area_interiors_{side}"] = scalar(
             con,
             f"SELECT coalesce(sum(zero_area_interiors), 0) "
-            f"FROM {side}_orientation",
+            f"FROM {side}_structure",
         )
         metrics[f"relations_with_zero_area_interiors_{side}"] = scalar(
             con,
-            f"SELECT count(*) FROM {side}_orientation "
+            f"SELECT count(*) FROM {side}_structure "
             "WHERE zero_area_interiors > 0",
         )
 
@@ -1136,17 +1109,17 @@ def compare_relations(
                  THEN TRY(ST_IsValid(candidate_geometry)) END AS candidate_valid,
             CASE WHEN reference_geometry IS NOT NULL
                  THEN TRY(ST_IsValid(reference_geometry)) END AS reference_valid,
-            coalesce(candidate_orientation.non_ccw_exteriors, 0)
+            coalesce(candidate_structure.non_ccw_exteriors, 0)
                 AS candidate_non_ccw_exteriors,
-            coalesce(reference_orientation.non_ccw_exteriors, 0)
+            coalesce(reference_structure.non_ccw_exteriors, 0)
                 AS reference_non_ccw_exteriors,
-            coalesce(candidate_orientation.non_cw_interiors, 0)
+            coalesce(candidate_structure.non_cw_interiors, 0)
                 AS candidate_non_cw_interiors,
-            coalesce(reference_orientation.non_cw_interiors, 0)
+            coalesce(reference_structure.non_cw_interiors, 0)
                 AS reference_non_cw_interiors,
-            coalesce(candidate_orientation.zero_area_interiors, 0)
+            coalesce(candidate_structure.zero_area_interiors, 0)
                 AS candidate_zero_area_interiors,
-            coalesce(reference_orientation.zero_area_interiors, 0)
+            coalesce(reference_structure.zero_area_interiors, 0)
                 AS reference_zero_area_interiors,
             candidate_structure.component_count AS candidate_component_count,
             reference_structure.component_count AS reference_component_count,
@@ -1179,8 +1152,6 @@ def compare_relations(
         FROM comparison_relation AS comparison
         LEFT JOIN candidate_structure USING (id)
         LEFT JOIN reference_structure USING (id)
-        LEFT JOIN candidate_orientation USING (id)
-        LEFT JOIN reference_orientation USING (id)
         WHERE NOT candidate_present
            OR NOT reference_present
            OR coalesce(candidate_malformed, false)
@@ -1205,12 +1176,12 @@ def compare_relations(
                 OR TRY(ST_IsValid(reference_geometry)) IS DISTINCT FROM true
             )
            )
-           OR coalesce(candidate_orientation.non_ccw_exteriors, 0) > 0
-           OR coalesce(reference_orientation.non_ccw_exteriors, 0) > 0
-           OR coalesce(candidate_orientation.non_cw_interiors, 0) > 0
-           OR coalesce(reference_orientation.non_cw_interiors, 0) > 0
-           OR coalesce(candidate_orientation.zero_area_interiors, 0) > 0
-           OR coalesce(reference_orientation.zero_area_interiors, 0) > 0
+           OR coalesce(candidate_structure.non_ccw_exteriors, 0) > 0
+           OR coalesce(reference_structure.non_ccw_exteriors, 0) > 0
+           OR coalesce(candidate_structure.non_cw_interiors, 0) > 0
+           OR coalesce(reference_structure.non_cw_interiors, 0) > 0
+           OR coalesce(candidate_structure.zero_area_interiors, 0) > 0
+           OR coalesce(reference_structure.zero_area_interiors, 0) > 0
            OR (
                 candidate_type IN ('POLYGON', 'MULTIPOLYGON')
             AND candidate_structure.component_count IS NULL
@@ -1260,12 +1231,12 @@ def compare_relations(
                  AND reference_geometry IS NOT NULL
                  AND candidate_type IS DISTINCT FROM reference_type
                 )
-                OR coalesce(candidate_orientation.non_ccw_exteriors, 0) > 0
-                OR coalesce(reference_orientation.non_ccw_exteriors, 0) > 0
-                OR coalesce(candidate_orientation.non_cw_interiors, 0) > 0
-                OR coalesce(reference_orientation.non_cw_interiors, 0) > 0
-                OR coalesce(candidate_orientation.zero_area_interiors, 0) > 0
-                OR coalesce(reference_orientation.zero_area_interiors, 0) > 0
+                OR coalesce(candidate_structure.non_ccw_exteriors, 0) > 0
+                OR coalesce(reference_structure.non_ccw_exteriors, 0) > 0
+                OR coalesce(candidate_structure.non_cw_interiors, 0) > 0
+                OR coalesce(reference_structure.non_cw_interiors, 0) > 0
+                OR coalesce(candidate_structure.zero_area_interiors, 0) > 0
+                OR coalesce(reference_structure.zero_area_interiors, 0) > 0
                 OR (
                      candidate_type IN ('POLYGON', 'MULTIPOLYGON')
                  AND candidate_structure.component_count IS NULL
@@ -1489,6 +1460,7 @@ def main() -> None:
         "empty_reference",
         "invalid_candidate",
         "invalid_reference",
+        "validity_mismatch",
         "topology_mismatch",
         "duplicate_candidate",
         "duplicate_reference",

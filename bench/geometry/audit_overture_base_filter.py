@@ -43,9 +43,6 @@ NULL = object()
 
 
 def build_parser() -> argparse.ArgumentParser:
-    default_checkout = os.environ.get(
-        "TF_DATA_PLATFORM", "/home/brad/dev/tf-data-platform"
-    )
     parser = argparse.ArgumentParser(
         description=(
             "Check the Rust tight Overture Base predicate against the rule ASTs "
@@ -55,13 +52,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tf-data-platform",
         type=Path,
-        default=Path(default_checkout),
+        default=None,
         help=(
-            "path to tf-data-platform "
-            "(default: $TF_DATA_PLATFORM or /home/brad/dev/tf-data-platform)"
+            "path to a local tf-data-platform checkout "
+            "(defaults to $TF_DATA_PLATFORM; there is no built-in path)"
         ),
     )
     return parser
+
+
+def resolve_checkout(checkout: Path | None) -> Path:
+    if checkout is not None:
+        return checkout.resolve()
+    from_environment = os.environ.get("TF_DATA_PLATFORM")
+    if from_environment:
+        return Path(from_environment).resolve()
+    raise SystemExit(
+        "no tf-data-platform checkout given: set TF_DATA_PLATFORM or pass "
+        "--tf-data-platform /path/to/tf-data-platform"
+    )
 
 
 def tri_and(left, right):
@@ -343,7 +352,9 @@ def validate_paths(
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    tf_base, rust_module = validate_paths(parser, args.tf_data_platform.resolve())
+    tf_base, rust_module = validate_paths(
+        parser, resolve_checkout(args.tf_data_platform)
+    )
     source, total_rules, generated_cases = generate_rust(tf_base, rust_module)
 
     try:

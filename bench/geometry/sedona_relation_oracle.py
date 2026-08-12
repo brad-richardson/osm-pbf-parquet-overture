@@ -1,3 +1,12 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "apache-sedona[spark]==1.9.0",
+#     "pyspark==4.0.1",
+#     "pandas==3.0.5",
+# ]
+# ///
 """Sedona relation-geometry oracle for the pinned Overture implementation.
 
 Usage: sedona_relation_oracle.py <input> <output-root>
@@ -12,6 +21,8 @@ The engine is deliberately not hidden: set ``SEDONA_JAR`` to a local shaded
 jar. Sedona 1.9 can read ``ORACLE_INPUT_FORMAT=osmpbf`` directly. Sedona 1.6.1,
 the version pinned by the source checkout, has no OSM PBF data source; first
 decode the PBF to the same raw schema and use ``ORACLE_INPUT_FORMAT=parquet``.
+The script header pins the 1.9 client; the 1.6.1 run still needs its own
+interpreter, so invoke this file with that Python instead of executing it.
 """
 
 from __future__ import annotations
@@ -128,7 +139,10 @@ def aggregate_polygons_query():
 if len(sys.argv) != 3:
     raise SystemExit("usage: sedona_relation_oracle.py <input> <output-root>")
 input_path, output_root = sys.argv[1:3]
-jar = Path(os.environ["SEDONA_JAR"]).resolve()
+sedona_jar = os.environ.get("SEDONA_JAR")
+if not sedona_jar:
+    raise SystemExit("SEDONA_JAR must point at a local shaded Sedona jar")
+jar = Path(sedona_jar).resolve()
 if not jar.is_file():
     raise SystemExit(f"SEDONA_JAR does not exist: {jar}")
 workers = int(os.environ.get("ORACLE_WORKERS", "2"))

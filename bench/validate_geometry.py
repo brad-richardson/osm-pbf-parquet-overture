@@ -183,16 +183,13 @@ def create_view(
     if "id" not in columns or "geometry" not in columns:
         raise SystemExit(f"{name} must contain id and geometry columns")
     geometry_type = columns["geometry"].upper()
-    if geometry_type.startswith("GEOMETRY"):
-        parsed = "geometry"
-        malformed = "false"
-    elif geometry_type in {"BLOB", "BYTEA", "BINARY"}:
-        parsed = "TRY(ST_GeomFromWKB(geometry))"
-        malformed = "geometry IS NOT NULL AND TRY(ST_GeomFromWKB(geometry)) IS NULL"
-    else:
+    if geometry_type not in {"BLOB", "BYTEA", "BINARY"}:
         raise SystemExit(
-            f"{name}.geometry has unsupported DuckDB type {columns['geometry']}"
+            f"{name}.geometry has unsupported DuckDB type {columns['geometry']}; "
+            "expected physical binary WKB"
         )
+    parsed = "TRY(ST_GeomFromWKB(geometry))"
+    malformed = "geometry IS NOT NULL AND TRY(ST_GeomFromWKB(geometry)) IS NULL"
     con.execute(f"""
         CREATE TEMP VIEW {name} AS
         SELECT
@@ -965,7 +962,10 @@ def main() -> None:
     con.execute(f"SET threads = {args.threads}")
     con.execute(f"SET memory_limit = {quote(args.memory_limit)}")
     con.execute(f"SET temp_directory = {quote(temp_directory)}")
-    con.execute("SET enable_geoparquet_conversion = true")
+    # Parse the physical WKB ourselves. DuckDB's GeoParquet conversion would
+    # hand back an already-decoded GEOMETRY column and hide malformed WKB
+    # behind a raw exception instead of the reported malformed_* metrics.
+    con.execute("SET enable_geoparquet_conversion = false")
     comparisons = {}
     actual = {}
     try:
