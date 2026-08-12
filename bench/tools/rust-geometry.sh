@@ -1,5 +1,5 @@
 #!/bin/bash
-# Purpose-built Rust node/way and experimental relation geometry output.
+# Purpose-built Rust node/way and relation geometry output.
 # Env: OSM_PBF_GEOMETRY_BIN, RUST_GEOMETRY_NODE_BACKEND,
 # RUST_GEOMETRY_NODE_MEMORY_MB, RUST_GEOMETRY_EXPECTED_NODES,
 # RUST_GEOMETRY_NODE_SCRATCH_DIR, RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB,
@@ -55,9 +55,9 @@ if [[ "${RUST_GEOMETRY_NODE_INDEX_REPORT_ONLY:-0}" == "1" ]]; then
     args+=(--node-index-report-only)
 fi
 if [[ "${RUST_GEOMETRY_EXPERIMENTAL_RELATION_TOPOLOGY:-0}" == "1" ]]; then
-    : "${RUST_GEOMETRY_RELATION_SCRATCH_DIR:?RUST_GEOMETRY_RELATION_SCRATCH_DIR is required for experimental relation topology}"
+    : "${RUST_GEOMETRY_RELATION_SCRATCH_DIR:?RUST_GEOMETRY_RELATION_SCRATCH_DIR is required for relation topology}"
     args+=(
-        --experimental-relation-topology
+        --relation-topology
         --relation-scratch-dir "$RUST_GEOMETRY_RELATION_SCRATCH_DIR"
         --relation-scratch-limit-gb "${RUST_GEOMETRY_RELATION_SCRATCH_LIMIT_GB:-128}"
     )

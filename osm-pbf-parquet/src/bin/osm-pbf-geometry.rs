@@ -25,9 +25,9 @@ fn main() -> OsmPbfParquetResult<()> {
             GeometryProfile::Complete => {
                 ("complete", "overture-tf-data-platform-ddb5b13b-node-way-v1")
             }
-            GeometryProfile::OvertureBase if telemetry_args.experimental_relation_topology => (
+            GeometryProfile::OvertureBase if telemetry_args.relation_topology => (
                 "overture-base",
-                "overture-tf-data-platform-ddb5b13b-base-depth0-i-overlay-8.0.0-experimental-non-jts-exact",
+                "overture-tf-data-platform-ddb5b13b-base-depth0-i-overlay-8.0.0-e7-tolerance",
             ),
             GeometryProfile::OvertureBase => (
                 "overture-base",
@@ -85,7 +85,7 @@ fn main() -> OsmPbfParquetResult<()> {
                     stats.way_refs,
                     stats.missing_way_refs,
                 ));
-                if telemetry_args.experimental_relation_topology {
+                if telemetry_args.relation_topology {
                     let slowest_relation_id = stats
                         .relation_topology_slowest_relation_id
                         .map(|id| id.to_string())
@@ -144,7 +144,7 @@ fn main() -> OsmPbfParquetResult<()> {
             .as_ref()
             .map(|path| format!("{:?}", path.to_string_lossy()))
             .unwrap_or_else(|| "null".to_string());
-        let relation_topology_backend = if telemetry_args.experimental_relation_topology {
+        let relation_topology_backend = if telemetry_args.relation_topology {
             "\"i_overlay=8.0.0;i64-e7;ogc-evenodd;deterministic;not-jts-exact\""
         } else {
             "null"
@@ -183,7 +183,7 @@ fn main() -> OsmPbfParquetResult<()> {
             geometry_rules,
             telemetry_args.dependency_report_only,
             telemetry_args.node_index_report_only,
-            telemetry_args.experimental_relation_topology,
+            telemetry_args.relation_topology,
             relation_topology_backend,
             telemetry_args.get_worker_threads(),
             node_backend,

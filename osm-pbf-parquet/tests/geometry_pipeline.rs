@@ -87,7 +87,7 @@ fn run_relation_topology_layout(
         .arg(layout)
         .arg("--profile")
         .arg("overture-base")
-        .arg("--experimental-relation-topology")
+        .arg("--relation-topology")
         .arg("--relation-scratch-dir")
         .arg(scratch)
         .arg("--relation-scratch-limit-gb")
@@ -98,7 +98,7 @@ fn run_relation_topology_layout(
         .arg("1")
         .env("BENCH_PHASES_JSON", telemetry)
         .status()
-        .expect("failed to run experimental relation topology")
+        .expect("failed to run relation topology")
 }
 
 fn run_mmap_rank(
@@ -301,7 +301,7 @@ fn overture_base_profile_separates_public_roots_from_relation_way_inputs() {
 }
 
 #[test]
-fn experimental_base_relation_topology_emits_valid_and_null_rows() {
+fn base_relation_topology_emits_valid_and_null_rows() {
     let input = common::write_relation_topology_pbf("geometry-relation-topology-input");
     let output = output_dir("geometry-relation-topology-output");
     let scratch = output_dir("geometry-relation-topology-scratch");

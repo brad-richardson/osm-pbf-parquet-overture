@@ -7,15 +7,15 @@
 //! member-way dependencies, then performs the same forward stream while
 //! filtering public roots. Sidecar output publishes relation-member ways as a
 //! separate raw LineString partition; inline output keeps that intermediate
-//! local. An explicit Overture-Base-only experiment can also
-//! retain those roots, persist their resolved linework in local scratch, and
-//! assemble relation Polygon/MultiPolygon rows with the pure-Rust `i_overlay`
-//! backend. That backend is deterministic but is not JTS/Sedona exact.
+//! local. An Overture-Base-only opt-in additionally retains those roots,
+//! persists their resolved linework in local scratch, and assembles relation
+//! Polygon/MultiPolygon rows with the pure-Rust `i_overlay` backend. That
+//! backend is deterministic and agrees with Sedona to within the published E7
+//! precision, but is not byte-identical to JTS.
 //!
-//! The first retained-root implementation is intentionally region-scale: it
-//! keeps selected relation tags and members in memory after the tail prescan.
-//! A planet run needs a separate root spool before this becomes its topology
-//! architecture.
+//! Relation assembly is intentionally region-scale: it keeps selected relation
+//! tags and members in memory after the tail prescan. A planet run needs a
+//! separate root spool before this becomes its topology architecture.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -111,8 +111,8 @@ pub struct GeometryArgs {
     #[arg(long, default_value_t = 3)]
     pub compression: u8,
 
-    /// Tokio runtime and experimental relation-topology worker count. PBF
-    /// decode and node/way construction still preserve block order.
+    /// Tokio runtime and relation-topology worker count. PBF decode and
+    /// node/way construction still preserve block order.
     #[arg(long)]
     pub worker_threads: Option<usize>,
 
@@ -170,11 +170,18 @@ pub struct GeometryArgs {
     #[arg(long)]
     pub keep_node_index: bool,
 
-    /// EXPERIMENTAL, REGION-SCALE: assemble selected Overture Base relations
-    /// with deterministic pure-Rust i_overlay topology. This is not JTS/Sedona
-    /// exact and currently retains selected roots in memory.
-    #[arg(long)]
-    pub experimental_relation_topology: bool,
+    /// Assemble selected Overture Base relations into Polygon/MultiPolygon
+    /// geometry with deterministic pure-Rust i_overlay topology.
+    ///
+    /// Geometry agrees with Sedona to within the published E7 coordinate
+    /// precision, with identical geometry type, component count, validity and
+    /// ring orientation; it is not byte-identical to JTS, and integer overlay
+    /// never will be. See bench/geometry/README.md for the measurement.
+    ///
+    /// Still region-scale: selected roots are retained in memory after the
+    /// tail prescan, so a planet run needs a bounded root spool first.
+    #[arg(long, alias = "experimental-relation-topology")]
+    pub relation_topology: bool,
 
     /// Existing local directory under which the experimental relation backend
     /// creates one unique relation-way store child.
@@ -239,22 +246,21 @@ impl GeometryArgs {
                     .to_string(),
             ));
         }
-        if self.experimental_relation_topology {
+        if self.relation_topology {
             if self.profile != GeometryProfile::OvertureBase {
                 return Err(OsmPbfParquetError::InvalidArgument(
-                    "--experimental-relation-topology requires --profile overture-base".to_string(),
+                    "--relation-topology requires --profile overture-base".to_string(),
                 ));
             }
             if self.dependency_report_only || self.node_index_report_only {
                 return Err(OsmPbfParquetError::InvalidArgument(
-                    "--experimental-relation-topology writes geometry and cannot be combined with a report-only mode"
+                    "--relation-topology writes geometry and cannot be combined with a report-only mode"
                         .to_string(),
                 ));
             }
             if self.relation_scratch_dir.is_none() {
                 return Err(OsmPbfParquetError::InvalidArgument(
-                    "--relation-scratch-dir is required for --experimental-relation-topology"
-                        .to_string(),
+                    "--relation-scratch-dir is required for --relation-topology".to_string(),
                 ));
             }
             if self.relation_scratch_limit_gb == 0 {
@@ -265,7 +271,7 @@ impl GeometryArgs {
             self.relation_scratch_limit_bytes()?;
         } else if self.relation_scratch_dir.is_some() || self.keep_relation_store {
             return Err(OsmPbfParquetError::InvalidArgument(
-                "--relation-scratch-dir and --keep-relation-store require --experimental-relation-topology"
+                "--relation-scratch-dir and --keep-relation-store require --relation-topology"
                     .to_string(),
             ));
         }
@@ -582,7 +588,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         return node_index_report(&args, &input, started).await;
     }
     let base_prescan = if args.profile == GeometryProfile::OvertureBase {
-        Some(prescan_base_relations(&input, args.experimental_relation_topology).await?)
+        Some(prescan_base_relations(&input, args.relation_topology).await?)
     } else {
         None
     };
@@ -621,10 +627,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     // closes mappings before attempting to remove their directory.
     let mut relation_way_store = created_relation_way_store;
     if let Some(store) = relation_way_store.as_ref() {
-        info!(
-            "experimental non-JTS-exact relation-way store path: {}",
-            store.directory().display()
-        );
+        info!("relation-way store path: {}", store.directory().display());
     }
 
     let common_options = |partition| GeometrySidecarOptions {
@@ -671,7 +674,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         .map(|_| GeometrySidecarWriter::new(common_options(GeometryPartition::RelationWay)))
         .transpose()?;
     let mut relation_writer = args
-        .experimental_relation_topology
+        .relation_topology
         .then(|| match args.output_layout {
             GeometryOutputLayout::Sidecar => {
                 GeometrySidecarWriter::new(common_options(GeometryPartition::Relation))
@@ -770,17 +773,17 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         stats.way_phase_micros = forward_micros.saturating_sub(stats.node_phase_micros);
     }
 
-    if args.experimental_relation_topology {
+    if args.relation_topology {
         let relation_started = Instant::now();
         let prescan = base_prescan
             .as_ref()
-            .expect("validated experimental relation topology has a Base prescan");
+            .expect("validated relation topology has a Base prescan");
         let store = relation_way_store
             .as_ref()
-            .expect("experimental relation topology has a relation-way store");
+            .expect("relation topology has a relation-way store");
         let writer = relation_writer
             .as_mut()
-            .expect("experimental relation topology has a relation writer");
+            .expect("relation topology has a relation writer");
         write_relation_geometries(
             &prescan.result.dependencies.relations,
             store,
@@ -817,12 +820,12 @@ fn create_relation_way_store(
     args: &GeometryArgs,
     prescan: Option<&BasePrescan>,
 ) -> OsmPbfParquetResult<(Option<RelationWayStore>, Option<RelationStoreCleanup>)> {
-    if !args.experimental_relation_topology {
+    if !args.relation_topology {
         return Ok((None, None));
     }
 
     let dependencies = &prescan
-        .expect("validated experimental relation topology has a Base prescan")
+        .expect("validated relation topology has a Base prescan")
         .result
         .dependencies;
     // Keep the store alive past the driver return so the binary can emit its
@@ -831,7 +834,7 @@ fn create_relation_way_store(
     let config = RelationWayStoreConfig::new(
         args.relation_scratch_dir
             .as_ref()
-            .expect("validated experimental relation scratch directory"),
+            .expect("validated relation scratch directory"),
         args.relation_scratch_limit_bytes()?,
     )
     .with_persistence(ScratchPersistence::Keep);

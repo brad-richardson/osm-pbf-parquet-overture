@@ -119,7 +119,7 @@ target/release/osm-pbf-geometry \
   --input relation-complete-extract.osm.pbf \
   --output base-with-relations \
   --profile overture-base \
-  --experimental-relation-topology \
+  --relation-topology \
   --relation-scratch-dir /local/nvme/osm-relation-scratch \
   --relation-scratch-limit-gb 128
 ```
@@ -329,7 +329,7 @@ survives, while a missing-only relation remains null. Member roles affect only
 exact `subarea` exclusion. Outer/inner containment is produced by symmetric
 difference, not by role-directed shell/hole construction.
 
-Create the type-sorted fixture PBF and run the experimental Rust path:
+Create the type-sorted fixture PBF and run the Rust relation path:
 
 ```bash
 relation_work=$(mktemp -d)
@@ -342,7 +342,7 @@ target/release/osm-pbf-geometry \
   --input "$relation_work/relation_geometry.osm.pbf" \
   --output "$relation_work/rust" \
   --profile overture-base \
-  --experimental-relation-topology \
+  --relation-topology \
   --node-memory-mb 64 \
   --relation-scratch-dir "$relation_work"
 ```
@@ -1205,7 +1205,7 @@ reproduces that gap on a fresh input and tests whether a tolerance-based
 contract closes it.
 
 Input `bench/data/maine-bbox.osm.pbf`. Candidate: this tool, `overture-base`
-profile with `--experimental-relation-topology`, 9,537 relation rows. Oracle:
+profile with `--relation-topology`, 9,537 relation rows. Oracle:
 `bench/geometry/sedona_relation_oracle.py` on Sedona 1.9.0 / Spark 4.0.1 /
 JDK 17, 11,662 rows (it applies no Base tag filter, so it is a superset and
 the comparison runs `--reference-superset`). 9,497 rows are comparable on
@@ -1268,3 +1268,26 @@ with identical type, component count, validity and ring orientation" — not
 "byte-identical to JTS", which integer overlay will never be. Chasing exact
 JTS parity would mean adopting JTS noding semantics wholesale, which is the
 dependency this tool exists to remove.
+
+### Promoted off experimental (2026-08-12)
+
+On the strength of the measurement above, relation topology is no longer an
+experiment. `--experimental-relation-topology` became `--relation-topology`;
+the old spelling still parses as an alias so recorded invocations keep
+working.
+
+The stated correctness contract for relation geometry is now:
+
+> identical geometry type, component count, validity and ring orientation,
+> and agreement with Sedona to within 1e-7 degrees, the E7 precision the
+> coordinates are published at.
+
+It is deliberately not `ST_Equals`. Integer overlay and JTS node
+intersections differently, and matching JTS bit-for-bit would mean adopting
+JTS noding semantics, which is the dependency this tool exists to remove.
+`validate_relations.py --geometry-tolerance 1e-7` is the gate; the strict
+`ST_Equals` count stays reported so the difference remains visible.
+
+What is still not claimed: planet scale. Relation assembly keeps selected
+roots in memory after the tail prescan, so it needs a bounded root spool
+before a planet run. That is a scale limit, not a correctness one.
