@@ -1196,3 +1196,75 @@ they depend on nothing the following blocks need. Moving `flush_batch` onto
 a bounded background queue would overlap them with node indexing and ref
 resolution. That is worth more than everything decode parallelism could
 have offered, and it is the reason CPU stays near one core.
+
+## The relation gap under a tolerance contract (2026-08-12)
+
+The overnight session left the relation path experimental because 176 of
+6,767 Maine relations failed strict `ST_Equals` against Sedona. This
+reproduces that gap on a fresh input and tests whether a tolerance-based
+contract closes it.
+
+Input `bench/data/maine-bbox.osm.pbf`. Candidate: this tool, `overture-base`
+profile with `--experimental-relation-topology`, 9,537 relation rows. Oracle:
+`bench/geometry/sedona_relation_oracle.py` on Sedona 1.9.0 / Spark 4.0.1 /
+JDK 17, 11,662 rows (it applies no Base tag filter, so it is a superset and
+the comparison runs `--reference-superset`). 9,497 rows are comparable on
+both sides.
+
+Strict `ST_Equals` fails for **249 of 9,497 rows, 2.6%** — the same rate as
+the session's 176 of 6,767. Everything else is already clean:
+
+| gate | result |
+|---|---:|
+| top-level type mismatch | 0 |
+| component count mismatch | 0 |
+| invalid candidate / reference | 0 / 0 |
+| validity mismatch | 0 |
+| CCW exterior / CW interior violations | 0 |
+| point count differs | 1,048 |
+| `ST_Equals` fails | 249 |
+
+Note that 1,048 rows differ in point count while only 249 fail `ST_Equals`:
+most extra vertices are collinear and topologically irrelevant, which is
+exactly what `ST_Equals` is for. Symmetric-difference area across the 249:
+maximum 1.97e-9 square degrees, total 8.75e-9.
+
+The contract under test is Hausdorff distance: the two geometries agree if
+no point of either lies further than EPS from the other, implemented as
+mutual EPS-containment. Sweeping EPS over the 249 failures:
+
+| EPS (degrees) | accepted | still failing |
+|---|---:|---:|
+| 1e-11 | 233 | 16 |
+| 1e-10 | 233 | 16 |
+| 1e-9 | 233 | 16 |
+| 1e-8 | 233 | 16 |
+| **1e-7** | **249** | **0** |
+| 1e-6 | 249 | 0 |
+
+**The gap closes completely at 1e-7 and not before.** That is not a tuned
+threshold: 1e-7 is the E7 grid the coordinates live on and that Overture
+publishes, so a disagreement smaller than it cannot be represented in the
+output at all. Every one of the 249 disagreements is sub-grid.
+
+The gate is not vacuous. Comparing each geometry against a known
+displacement of itself, at EPS = 1e-7 it accepts 1e-9, 5e-8 and 9e-8 for all
+300 sampled rows and rejects 1.5e-7, 5e-7 and 1e-5 for all 300. It cuts
+where it says it does.
+
+Running the validator end to end:
+
+    validate_relations.py --candidate <rust> --reference <sedona> \
+        --reference-superset                       -> mismatch, topology_mismatch=249
+    validate_relations.py ... --geometry-tolerance 1e-7  -> match, tolerance_mismatch=0
+
+`ST_Equals` remains reported in both modes, so adopting the tolerance
+contract does not hide the gap; it states what the gap is.
+
+**Recommendation.** Promote the relation path from experimental on the
+tolerance contract, not on `ST_Equals`. The honest claim is "relation
+geometry agrees with Sedona to within the published coordinate precision,
+with identical type, component count, validity and ring orientation" — not
+"byte-identical to JTS", which integer overlay will never be. Chasing exact
+JTS parity would mean adopting JTS noding semantics wholesale, which is the
+dependency this tool exists to remove.
