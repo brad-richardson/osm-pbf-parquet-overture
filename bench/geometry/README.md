@@ -1363,12 +1363,17 @@ machine's 62 GB of RAM and the planet's 82.1 GiB does not. Extrapolating from
 the highest way ID written (132,590,320 of roughly 1.4e9), the way phase was
 on track for **about 4.1 hours**, and the run for 4.5.
 
-**This machine is the pathological case, not the deploy target, in two
-independent ways.** The target is 256 GB, where an 82 GiB index is resident
-with room to spare; this box has 62 GB, so it cannot cache the index at all.
-And the target streams output to S3, which never enters the page cache, while
-this run wrote 99.2 GB locally through the same cache it needed for the index.
-The benchmark carries both handicaps at once.
+**Correction: this machine is not the pathological case.** An earlier draft of
+this section argued the deploy target has 256 GB of RAM and would hold the
+82 GiB index resident. That is wrong. 256 GB is the *disk* limit on Fargate and
+Batch; the memory configuration is 32 vCPU / 64 GB, possibly 64/128. So the
+target has roughly the same memory as this 62 GB box, and the index does not
+fit there either. The fault regime measured here is the regime the deploy sees,
+which is why it is worth engineering against rather than explaining away.
+
+One handicap is real: this run wrote 99.2 GB locally through the same page
+cache it needed for the index, while the target streams output to S3 and never
+caches it. That inflates the local numbers but does not change the diagnosis.
 
 Poland is the "index resident" regime: 439,019,699 ref lookups, 401,151
 faults (0.09%), 91% CPU. Scaling that way phase to the planet's ~1.06e9 ways
@@ -1377,3 +1382,142 @@ gives **77 minutes single-threaded** — CPU-bound, on one core of twenty.
 So the honest reading is not "planet is out of reach" but "planet is out of
 reach on a 62 GB box with a full-node index, and nothing in the pipeline is
 parallel yet."
+
+## Hiding page-fault latency: what worked and what didn't (2026-08-12)
+
+The planet kill left one diagnosis: the way phase is latency-bound at queue
+depth one. The drive was 97% idle while 76% of way-phase wall time was spent
+off-CPU. Three attempts to fix that, measured under a cgroup harness that
+reproduces the planet fault regime on Poland in 15 minutes instead of 4.5
+hours:
+
+```
+systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 <run>
+```
+
+At 6G the Poland fault rate is 0.819% of refs against the planet's 0.902% —
+close enough that conclusions transfer, and cheap enough to iterate on.
+
+### Sorted synchronous touch: no effect
+
+Walking each block's refs in ascending node order before resolving them, so the
+kernel sees sequential access. Wall +0.2%, faults −0.2%, CPU +4.9%.
+
+The fault count being *identical* is the whole result. Sorting changes when
+pages are touched, not which, so there was never any thrash for it to remove —
+these are compulsory misses. And a synchronous touch still blocks on one I/O at
+a time, so the kernel's readahead heuristic, which fires on sequential
+streaming, never engaged on sparse-ascending access. Reverted.
+
+### Asynchronous MADV_WILLNEED: 40-46% off the way phase
+
+Same offsets, same sort, but handed to `madvise(MADV_WILLNEED)` as coalesced
+ranges (gaps up to 64 KiB merged) instead of touched. The presence bitmap and
+rank samples stay resident, so computing a coordinate's byte offset is nearly
+free; only the coordinate read faults.
+
+Two controlled same-session A/Bs on Poland at the 6G cap:
+
+| | run A base | run A pf | run B base | run B pf |
+|---|---:|---:|---:|---:|
+| wall | 890.1s | 597.7s | 912.9s | 555.0s |
+| way phase | 714.0s | 437.3s | 739.9s | 399.8s |
+| major faults | 3,498,118 | 1,638,731 | 3,498,030 | 1,652,707 |
+| CPU | 369.7s | 380.9s | 368.0s | 376.0s |
+
+Way-phase reduction: **38.7%** and **46.0%**. Quote the range, not a point.
+The baselines agree to 0.003% on fault count, so the spread lives entirely in
+the prefetch leg, whose timing depends on how well readahead overlaps and is
+therefore far more sensitive to machine state than a fault-bound baseline.
+
+Roughly half the faults disappear, at ~2-3% more CPU. Coalescing is doing real
+work: one advised range serves many lookups that were previously separate
+faults.
+
+### Lookahead distance: actively harmful
+
+If readahead needs time to land, advising N blocks ahead should beat advising
+the block about to be processed. It does not. Sweep at the 6G cap, all four
+runs doing identical work (44,495,932 ways, 194,910 missing refs, 372,912,339
+refs advised):
+
+| lead | wall | major faults | way phase |
+|---:|---:|---:|---:|
+| **0** | **7:47** | **1,646,530** | **318.4s** |
+| 2 | 9:55 | 1,681,874 | 423.5s |
+| 6 | 9:28 | 1,729,092 | 420.5s |
+| 16 | 10:21 | 1,826,605 | 456.0s |
+
+Faults *rise* with lead, 1.65M -> 1.83M. That is the signature of advising too
+far ahead under memory pressure: pages are read in, then reclaimed before
+anything touches them, so the I/O is paid for and the fault happens anyway. At
+a 6G cap there is no headroom to park speculative pages. Advising the block you
+are about to consume is optimal because nothing can evict it in between. The
+lookahead machinery was reverted; only the flag's absence is kept.
+
+Note the lead-0 leg ran a 318.4s way phase, faster than either A/B prefetch
+leg at a nearly identical fault count. Same-session comparisons are sound;
+cross-session absolute times are not.
+
+### Parallel ref resolution: 74% off the way phase
+
+The frozen index is immutable and `get` takes `&self`, so a block's lookups are
+independent. Resolving them across cores puts many faults in flight at once,
+which raises queue depth for *every* lookup rather than only the ones madvise
+can predict. Same 6G cap, same session:
+
+| config | wall | CPU | major faults | way phase |
+|---|---:|---:|---:|---:|
+| baseline | 912.9s | 368s | 3,498,030 | 739.9s |
+| prefetch | 555.0s | 376s | 1,652,707 | 399.8s |
+| **parallel** | **347.0s** | 402s | 3,292,738 | **189.4s** |
+| par+pf | 584.8s | 429s | 1,555,007 | 421.1s |
+
+Way phase **-74.4%**, wall **-62.0%**. All four emit identical statistics and
+Maine is byte-identical across seq/par/par+pf. CPU now exceeds wall (402s vs
+347s), so the pipeline is above one core for the first time.
+
+**Faults fall only 5.9%.** Parallelism does not avoid faults, it overlaps them
+-- the queue-depth hypothesis confirmed as directly as it can be.
+
+**Combining is worse than either alone, and this is the most useful result in
+the section.** `par+pf` takes the *fewest faults of any configuration* (1.55M,
+-56%) and is still 2.2x slower on the way phase than `parallel` at 3.29M
+faults. Fault count is not the objective function; stall time is. Most of this
+investigation implicitly treated them as interchangeable. The madvise pre-pass
+is serial per block, so against a resolve four times faster it lands on the
+critical path, and its pages compete for the same capped memory as the
+resolver's working set.
+
+## Index pruning is dead, settled by the consuming code (2026-08-12)
+
+Repeatedly floated: prune the node index to nodes some way references, so the
+planet index shrinks enough to stay resident. Two independent findings kill it.
+
+**Measured demand.** `osm-node-demand` counts distinct way-referenced node IDs
+with a presence bitmap. Poland: 340,508,438 nodes, 329,828,318 referenced,
+**96.86%**. Pruning saves 3.1% -- on the planet, 82 GiB to 79.5 GiB, which does
+not change whether it fits in 64 GB. The index is dominated by the coordinate
+array (8 bytes/node); the presence bitmap and rank samples are 36% of Poland's
+index but only ~2% of the planet's, so there is nothing else to reclaim.
+
+**The consumers need every way anyway.** In `tf-data-platform` at ddb5b13b,
+`omf/omf/utilities/osm_geometry.py` is the stage this tool replaces, and
+`build_linestring_for_ways` reads `FROM {ways_data}` with no `WHERE`: every way
+gets geometry. The long tag list in `build_ways_geometry_from_linestring`
+(building, landuse, natural, waterway, amenity, ...) only chooses polygon vs
+linestring; it selects nothing. Relations *are* filtered, to
+`tags['type'] IN ('boundary','multipolygon')`, which this tool already matches.
+
+So production is the Complete profile, and an earlier hope -- that the narrow
+`overture-base` census (6,642,575 roots over 31,761,276 member ways, ~3.5% of
+planet ways) meant a tiny needed set -- was measuring one theme, not a viable
+consumer.
+
+Consumers of the internal OSM tables: `osm_checks` (26 files, heaviest),
+`overture_transportation` (6), `overture_buildings`, `overture_divisions`,
+`omf`, and the `airflow/dags/osm` orchestration. Transportation is decisive on
+its own: `osm_nodes_to_connectors.py` consumes raw OSM **nodes** to derive
+connectors from nodes shared between ways, so the node table is a published
+product, not an intermediate. Its way predicate is `ALLOWED_HIGHWAY_TAG_VALUES`
+(25 values) union any `railway` union `route=ferry`, linestrings only.
