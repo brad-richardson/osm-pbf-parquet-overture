@@ -1359,9 +1359,7 @@ async fn process_geometry_block(
         }
         prefetch_buffer.sort_unstable();
         prefetch_buffer.dedup();
-        for &node_id in prefetch_buffer.iter() {
-            let _ = node_store.get(node_id);
-        }
+        node_store.prefetch(prefetch_buffer);
         stats.prefetched_refs += prefetch_buffer.len() as u64;
     }
 

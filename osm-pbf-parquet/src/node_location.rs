@@ -222,6 +222,14 @@ pub trait NodeLocationStore: Send + Sync {
 
     fn get(&self, node_id: i64) -> Option<CoordinateE7>;
 
+    /// Queue asynchronous readahead for `node_ids` if the backend can.
+    ///
+    /// Purely advisory: it must not change what [`Self::get`] returns. The
+    /// in-RAM backend has nothing to prefetch and ignores it.
+    fn prefetch(&self, node_ids: &[i64]) {
+        let _ = node_ids;
+    }
+
     fn stats(&self) -> NodeLocationStats;
 
     /// Finish a sequential build and make lookups available. Heap stores are

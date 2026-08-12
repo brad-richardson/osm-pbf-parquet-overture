@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memmap2::{Mmap, MmapMut, MmapOptions};
+use memmap2::{Advice, Mmap, MmapMut, MmapOptions};
 
 use crate::geometry::CoordinateE7;
 use crate::node_location::{
@@ -376,7 +376,8 @@ impl FrozenShard {
         })
     }
 
-    fn get(&self, local_id: u64) -> Option<CoordinateE7> {
+    /// Byte offset of this node's packed coordinate, without reading it.
+    fn coordinate_byte_offset(&self, local_id: u64) -> Option<u64> {
         debug_assert!(local_id < self.layout.ids);
         let word_index = local_id / 64;
         let bit_index = local_id % 64;
@@ -407,10 +408,58 @@ impl FrozenShard {
         let lower_mask = bit - 1;
         rank += u64::from((word & lower_mask).count_ones());
         debug_assert!(rank < self.entries);
-        CoordinateE7::unpack(read_u64(
-            &self.mmap,
-            (self.layout.coordinate_offset + rank * 8) as usize,
-        ))
+        Some(self.layout.coordinate_offset + rank * 8)
+    }
+
+    /// Queue asynchronous readahead for the coordinates of `local_ids`.
+    ///
+    /// The bitmap and rank samples are small enough to stay cached, so
+    /// resolving an ID to its coordinate offset is nearly free; it is the
+    /// coordinate read that faults. Issuing `MADV_WILLNEED` over the offsets a
+    /// block will need lets the drive work on many of them at once instead of
+    /// one blocking fault at a time, which is the whole difference between
+    /// queue depth one and queue depth many.
+    fn prefetch(&self, local_ids: &[u64], scratch: &mut Vec<u64>) {
+        scratch.clear();
+        scratch.extend(
+            local_ids
+                .iter()
+                .filter_map(|&local_id| self.coordinate_byte_offset(local_id)),
+        );
+        if scratch.is_empty() {
+            return;
+        }
+        scratch.sort_unstable();
+
+        // Coalesce so a run of nearby coordinates becomes one advise call.
+        // Merging across small gaps reads a little extra rather than issuing
+        // thousands of page-sized requests.
+        const MERGE_GAP_BYTES: u64 = 64 * 1024;
+        let (mut start, mut end) = (scratch[0], scratch[0] + 8);
+        for &offset in &scratch[1..] {
+            if offset <= end.saturating_add(MERGE_GAP_BYTES) {
+                end = offset + 8;
+            } else {
+                let _ = self.advise_will_need(start, end);
+                (start, end) = (offset, offset + 8);
+            }
+        }
+        let _ = self.advise_will_need(start, end);
+    }
+
+    fn advise_will_need(&self, start: u64, end: u64) -> std::io::Result<()> {
+        let start = start as usize;
+        let len = (end - start as u64) as usize;
+        let len = len.min(self.mmap.len().saturating_sub(start));
+        if len == 0 {
+            return Ok(());
+        }
+        self.mmap.advise_range(Advice::WillNeed, start, len)
+    }
+
+    fn get(&self, local_id: u64) -> Option<CoordinateE7> {
+        let offset = self.coordinate_byte_offset(local_id)?;
+        CoordinateE7::unpack(read_u64(&self.mmap, offset as usize))
     }
 }
 
@@ -648,6 +697,25 @@ impl NodeLocationStore for MmapRankNodeLocationStore {
         self.entries += 1;
         self.last_node_id = Some(node_id);
         Ok(InsertOutcome::Inserted)
+    }
+
+    fn prefetch(&self, node_ids: &[i64]) {
+        let Some(shards) = self.frozen.as_ref() else {
+            return;
+        };
+        let local_mask = (1u64 << self.shard_bits) - 1;
+        let mut locals: Vec<u64> = Vec::new();
+        let mut scratch: Vec<u64> = Vec::new();
+        for shard in shards {
+            locals.clear();
+            locals.extend(node_ids.iter().filter_map(|&node_id| {
+                let unsigned = u64::try_from(node_id).ok()?;
+                (unsigned >> self.shard_bits == shard.index).then(|| unsigned & local_mask)
+            }));
+            if !locals.is_empty() {
+                shard.prefetch(&locals, &mut scratch);
+            }
+        }
     }
 
     fn get(&self, node_id: i64) -> Option<CoordinateE7> {
