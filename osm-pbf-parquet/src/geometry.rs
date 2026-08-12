@@ -12,6 +12,8 @@
 /// Both valid longitude and latitude ranges fit in `i32` at this scale. The
 /// packed node index can therefore store one coordinate in exactly eight
 /// bytes without floating-point ambiguity.
+use crate::geo_wkb::{Bounds, GeometryType, ParsedGeometry};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CoordinateE7 {
     lon: i32,
@@ -100,11 +102,47 @@ impl WayGeometryType {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EncodedWayGeometry {
     pub geometry_type: WayGeometryType,
     pub point_count: usize,
     pub wkb: Vec<u8>,
+    /// Degree-space bounds of `wkb`, derived from the same coordinates it was
+    /// written from. Byte-for-byte equal to parsing `wkb` back, because the
+    /// encoder writes exactly these `f64` values and min/max is exact.
+    pub(crate) bounds: Option<Bounds>,
+}
+
+impl EncodedWayGeometry {
+    /// What a writer would otherwise recover by re-parsing `wkb`.
+    pub(crate) fn digest(&self) -> ParsedGeometry {
+        ParsedGeometry {
+            geometry_type: match self.geometry_type {
+                WayGeometryType::LineString => GeometryType::LineString,
+                WayGeometryType::Polygon => GeometryType::Polygon,
+            },
+            bounds: self.bounds,
+        }
+    }
+}
+
+/// The digest of a Point WKB, which is fully determined by its coordinate.
+pub(crate) fn point_digest(coordinate: CoordinateE7) -> ParsedGeometry {
+    ParsedGeometry {
+        geometry_type: GeometryType::Point,
+        bounds: Some(Bounds::point(coordinate.longitude(), coordinate.latitude())),
+    }
+}
+
+/// Bounds over the degree values the encoders write for `points`.
+fn degree_bounds(points: &[CoordinateE7]) -> Option<Bounds> {
+    let mut points = points.iter();
+    let first = points.next()?;
+    let mut bounds = Bounds::point(first.longitude(), first.latitude());
+    for point in points {
+        bounds.add(point.longitude(), point.latitude());
+    }
+    Some(bounds)
 }
 
 /// Encode a 2D little-endian WKB Point after Overture's 7dp quantization.
@@ -197,6 +235,7 @@ where
     Some(EncodedWayGeometry {
         geometry_type,
         point_count: points.len(),
+        bounds: degree_bounds(&points),
         wkb,
     })
 }
@@ -222,6 +261,7 @@ pub fn encode_relation_way_linestring_wkb(points: &[CoordinateE7]) -> Option<Enc
     Some(EncodedWayGeometry {
         geometry_type: WayGeometryType::LineString,
         point_count: points.len(),
+        bounds: degree_bounds(points),
         wkb: encode_linestring(points),
     })
 }
@@ -304,6 +344,79 @@ fn write_coordinate(wkb: &mut Vec<u8>, coordinate: CoordinateE7) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn encoder_digests_match_parsing_the_wkb_back() {
+        // The writers trust these digests instead of re-parsing, so a
+        // disagreement would silently corrupt GeoParquet bbox columns and the
+        // footer geometry_types/bbox metadata.
+        use crate::geo_wkb::parse_wkb;
+
+        let coordinates = [
+            (0, 0),
+            (-1_800_000_000, -900_000_000),
+            (1_800_000_000, 900_000_000),
+            (-691_234_567, 437_654_321),
+            (1, -1),
+        ];
+        for (lon, lat) in coordinates {
+            let point = CoordinateE7::from_e7(lon, lat).unwrap();
+            let wkb = encode_coordinate_point_wkb(point);
+            assert_eq!(
+                point_digest(point),
+                parse_wkb(&wkb).unwrap(),
+                "point digest for ({lon}, {lat})"
+            );
+        }
+
+        let square = [
+            CoordinateE7::from_e7(0, 0).unwrap(),
+            CoordinateE7::from_e7(10_000_000, 0).unwrap(),
+            CoordinateE7::from_e7(10_000_000, 10_000_000).unwrap(),
+            CoordinateE7::from_e7(0, 10_000_000).unwrap(),
+            CoordinateE7::from_e7(0, 0).unwrap(),
+        ];
+        // Clockwise, so the polygon path also exercises CCW reversal, which
+        // reorders coordinates without changing their extent.
+        let clockwise = [
+            CoordinateE7::from_e7(0, 0).unwrap(),
+            CoordinateE7::from_e7(0, 10_000_000).unwrap(),
+            CoordinateE7::from_e7(10_000_000, 10_000_000).unwrap(),
+            CoordinateE7::from_e7(10_000_000, 0).unwrap(),
+            CoordinateE7::from_e7(0, 0).unwrap(),
+        ];
+        let open = &square[..3];
+
+        for (label, points, tags) in [
+            (
+                "closed area way",
+                square.to_vec(),
+                vec![("building", "yes")],
+            ),
+            (
+                "clockwise area way",
+                clockwise.to_vec(),
+                vec![("building", "yes")],
+            ),
+            ("closed untagged way", square.to_vec(), vec![]),
+            ("open way", open.to_vec(), vec![("highway", "path")]),
+        ] {
+            let encoded = encode_resolved_way_wkb(points, tags).expect("way encodes");
+            assert_eq!(
+                encoded.digest(),
+                parse_wkb(&encoded.wkb).unwrap(),
+                "{label} digest"
+            );
+        }
+
+        let relation_line =
+            encode_relation_way_linestring_wkb(&square).expect("relation member encodes");
+        assert_eq!(
+            relation_line.digest(),
+            parse_wkb(&relation_line.wkb).unwrap(),
+            "relation member digest"
+        );
+    }
 
     #[test]
     fn the_publishable_predicate_agrees_with_the_relation_way_encoder() {

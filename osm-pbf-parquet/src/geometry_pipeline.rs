@@ -33,9 +33,11 @@ use sysinfo::{CpuRefreshKind, RefreshKind, System};
 use url::Url;
 
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
+use crate::geo_wkb::ParsedGeometry;
 use crate::geometry::{
-    CoordinateE7, WayGeometryType, encode_coordinate_point_wkb, encode_relation_way_linestring_wkb,
-    encode_resolved_way_wkb, relation_way_linestring_is_publishable, resolve_way_coordinates,
+    CoordinateE7, EncodedWayGeometry, WayGeometryType, encode_coordinate_point_wkb,
+    encode_relation_way_linestring_wkb, encode_resolved_way_wkb, point_digest,
+    relation_way_linestring_is_publishable, resolve_way_coordinates,
 };
 use crate::geometry_input::GeometryInput;
 use crate::geometry_sidecar::{GeometryPartition, GeometrySidecarOptions, GeometrySidecarWriter};
@@ -1334,11 +1336,17 @@ async fn process_geometry_block(
                         .expect("node writer remains open during node phase");
                     match writer {
                         GeometryOutputWriter::Sidecar(writer) => {
-                            writer.add(node.id(), wkb.as_ref().map(<[u8; 21]>::as_slice))?;
+                            writer.add_parsed(
+                                node.id(),
+                                wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                                wkb.as_ref().map(|(_, digest)| *digest),
+                            )?;
                         }
-                        GeometryOutputWriter::Inline(writer) => {
-                            writer.add_node(&node, wkb.as_ref().map(<[u8; 21]>::as_slice))?
-                        }
+                        GeometryOutputWriter::Inline(writer) => writer.add_node(
+                            &node,
+                            wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                            wkb.as_ref().map(|(_, digest)| *digest),
+                        )?,
                     }
                 }
             }
@@ -1353,11 +1361,17 @@ async fn process_geometry_block(
                         .expect("node writer remains open during node phase");
                     match writer {
                         GeometryOutputWriter::Sidecar(writer) => {
-                            writer.add(node.id(), wkb.as_ref().map(<[u8; 21]>::as_slice))?;
+                            writer.add_parsed(
+                                node.id(),
+                                wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                                wkb.as_ref().map(|(_, digest)| *digest),
+                            )?;
                         }
-                        GeometryOutputWriter::Inline(writer) => {
-                            writer.add_dense_node(&node, wkb.as_ref().map(<[u8; 21]>::as_slice))?
-                        }
+                        GeometryOutputWriter::Inline(writer) => writer.add_dense_node(
+                            &node,
+                            wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                            wkb.as_ref().map(|(_, digest)| *digest),
+                        )?,
                     }
                 }
             }
@@ -1430,7 +1444,11 @@ async fn process_geometry_block(
                     }
                     if let Some(writer) = relation_way_writer.as_deref_mut() {
                         let geometry = encode_relation_way_linestring_wkb(&points);
-                        writer.add(way.id(), geometry.as_ref().map(|it| it.wkb.as_slice()))?;
+                        writer.add_parsed(
+                            way.id(),
+                            geometry.as_ref().map(|it| it.wkb.as_slice()),
+                            geometry.as_ref().map(EncodedWayGeometry::digest),
+                        )?;
                     }
                 }
 
@@ -1445,10 +1463,18 @@ async fn process_geometry_block(
                             }
                             match way_writer {
                                 GeometryOutputWriter::Sidecar(writer) => {
-                                    writer.add(way.id(), Some(&geometry.wkb))?;
+                                    writer.add_parsed(
+                                        way.id(),
+                                        Some(&geometry.wkb),
+                                        Some(geometry.digest()),
+                                    )?;
                                 }
                                 GeometryOutputWriter::Inline(writer) => {
-                                    writer.add_way(&way, Some(&geometry.wkb))?;
+                                    writer.add_way(
+                                        &way,
+                                        Some(&geometry.wkb),
+                                        Some(geometry.digest()),
+                                    )?;
                                 }
                             }
                         }
@@ -1456,10 +1482,10 @@ async fn process_geometry_block(
                             stats.null_ways += 1;
                             match way_writer {
                                 GeometryOutputWriter::Sidecar(writer) => {
-                                    writer.add(way.id(), None)?;
+                                    writer.add_parsed(way.id(), None, None)?;
                                 }
                                 GeometryOutputWriter::Inline(writer) => {
-                                    writer.add_way(&way, None)?;
+                                    writer.add_way(&way, None, None)?;
                                 }
                             }
                         }
@@ -1514,14 +1540,19 @@ fn prepare_node(
     emit: bool,
     store: &mut dyn NodeLocationStore,
     stats: &mut GeometryRunStats,
-) -> OsmPbfParquetResult<Option<[u8; 21]>> {
+) -> OsmPbfParquetResult<Option<([u8; 21], ParsedGeometry)>> {
     let coordinate = CoordinateE7::from_degrees(lon, lat);
     if let Some(coordinate) = coordinate {
         store.insert(id, coordinate)?;
     }
     stats.nodes += 1;
     if emit {
-        let wkb = coordinate.map(encode_coordinate_point_wkb);
+        let wkb = coordinate.map(|coordinate| {
+            (
+                encode_coordinate_point_wkb(coordinate),
+                point_digest(coordinate),
+            )
+        });
         stats.emitted_nodes += 1;
         stats.null_nodes += u64::from(wkb.is_none());
         Ok(wkb)

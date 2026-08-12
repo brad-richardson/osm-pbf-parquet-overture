@@ -25,7 +25,7 @@ use parquet::schema::types::ColumnPath;
 use url::Url;
 
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
-use crate::geo_wkb::{GeometrySummary, parse_wkb};
+use crate::geo_wkb::{GeometrySummary, ParsedGeometry, parse_wkb};
 
 const DEFAULT_RECORD_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_FILE_BYTES: usize = 500 * 1024 * 1024;
@@ -206,6 +206,24 @@ impl GeometrySidecarWriter {
         }
 
         let parsed = geometry.map(parse_wkb).transpose()?;
+        self.add_parsed(id, geometry, parsed)
+    }
+
+    /// Add a row whose type and bounds the caller already knows.
+    ///
+    /// The pipeline builds this WKB itself, so re-deriving the digest by
+    /// parsing it back costs a full walk of every emitted geometry. `digest`
+    /// must describe `geometry` exactly; `add` is the parsing entry point for
+    /// callers that only hold bytes.
+    pub(crate) fn add_parsed(
+        &mut self,
+        id: i64,
+        geometry: Option<&[u8]>,
+        parsed: Option<ParsedGeometry>,
+    ) -> OsmPbfParquetResult<()> {
+        if self.closed {
+            return Err(OsmPbfParquetError::WriterClosed);
+        }
         self.ids.append_value(id);
         match geometry {
             Some(wkb) => self.geometries.append_value(wkb),

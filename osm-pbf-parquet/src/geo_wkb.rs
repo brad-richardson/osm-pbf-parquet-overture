@@ -93,7 +93,7 @@ impl Bounds {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ParsedGeometry {
     pub(crate) geometry_type: GeometryType,
     pub(crate) bounds: Option<Bounds>,

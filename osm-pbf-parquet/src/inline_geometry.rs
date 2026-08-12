@@ -485,14 +485,15 @@ impl InlineGeometryWriter {
     }
 
     /// Add an ordinary (non-dense) node and its already-built geometry.
-    pub fn add_node(
+    pub(crate) fn add_node(
         &mut self,
         node: &Node<'_>,
         geometry: Option<&[u8]>,
+        parsed: Option<ParsedGeometry>,
     ) -> OsmPbfParquetResult<()> {
         let info = node.info();
         let user = info.user().unwrap_or(Ok("")).unwrap_or("");
-        self.add_row(
+        self.append_parsed_row(
             node.id(),
             OSMType::Node,
             node.tags(),
@@ -507,18 +508,20 @@ impl InlineGeometryWriter {
             info.version(),
             Some(info.visible()),
             geometry,
+            parsed,
         )
     }
 
     /// Add a dense node and its already-built geometry.
-    pub fn add_dense_node(
+    pub(crate) fn add_dense_node(
         &mut self,
         node: &DenseNode<'_>,
         geometry: Option<&[u8]>,
+        parsed: Option<ParsedGeometry>,
     ) -> OsmPbfParquetResult<()> {
         let info = node.info();
         let user = info.map(|info| info.user().unwrap_or(""));
-        self.add_row(
+        self.append_parsed_row(
             node.id(),
             OSMType::Node,
             node.tags(),
@@ -533,14 +536,20 @@ impl InlineGeometryWriter {
             info.map(|info| info.version()),
             info.map(|info| info.visible()),
             geometry,
+            parsed,
         )
     }
 
     /// Add a way and its already-built geometry.
-    pub fn add_way(&mut self, way: &Way<'_>, geometry: Option<&[u8]>) -> OsmPbfParquetResult<()> {
+    pub(crate) fn add_way(
+        &mut self,
+        way: &Way<'_>,
+        geometry: Option<&[u8]>,
+        parsed: Option<ParsedGeometry>,
+    ) -> OsmPbfParquetResult<()> {
         let info = way.info();
         let user = info.user().unwrap_or(Ok("")).unwrap_or("");
-        self.add_row(
+        self.append_parsed_row(
             way.id(),
             OSMType::Way,
             way.tags(),
@@ -555,6 +564,7 @@ impl InlineGeometryWriter {
             info.version(),
             Some(info.visible()),
             geometry,
+            parsed,
         )
     }
 
@@ -676,6 +686,54 @@ impl InlineGeometryWriter {
         N: IntoIterator<Item = i64>,
         M: IntoIterator<Item = (OSMType, i64, Option<&'a str>)>,
     {
+        let parsed = geometry.map(parse_wkb).transpose()?;
+        self.append_parsed_row(
+            id,
+            osm_type,
+            tags,
+            lat,
+            lon,
+            nodes,
+            members,
+            changeset,
+            timestamp_ms,
+            uid,
+            user,
+            version,
+            visible,
+            geometry,
+            parsed,
+        )
+    }
+
+    /// Append a row whose geometry digest the caller already knows.
+    ///
+    /// See [`GeometrySidecarWriter::add_parsed`]: the pipeline produced this
+    /// WKB and should not pay to parse it back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_parsed_row<'a, T, N, M>(
+        &mut self,
+        id: i64,
+        osm_type: OSMType,
+        tags: T,
+        lat: Option<f64>,
+        lon: Option<f64>,
+        nodes: N,
+        members: M,
+        changeset: Option<i64>,
+        timestamp_ms: Option<i64>,
+        uid: Option<i32>,
+        user: Option<&str>,
+        version: Option<i32>,
+        visible: Option<bool>,
+        geometry: Option<&[u8]>,
+        parsed: Option<ParsedGeometry>,
+    ) -> OsmPbfParquetResult<()>
+    where
+        T: IntoIterator<Item = (&'a str, &'a str)>,
+        N: IntoIterator<Item = i64>,
+        M: IntoIterator<Item = (OSMType, i64, Option<&'a str>)>,
+    {
         if self.closed {
             return Err(OsmPbfParquetError::WriterClosed);
         }
@@ -685,7 +743,6 @@ impl InlineGeometryWriter {
                 self.options.partition
             )));
         }
-        let parsed = geometry.map(parse_wkb).transpose()?;
         let raw_bytes = self.osm.append_row(
             id,
             osm_type,
