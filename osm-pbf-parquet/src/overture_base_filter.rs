@@ -104,7 +104,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    scan_tags(tags).broad_candidates()
+    scan_tags::<true, _, _, _>(tags).broad_candidates()
 }
 
 /// Apply a rule-anchored tightening to the four broad Base prefilters.
@@ -125,7 +125,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    scan_tags(tags).tight_candidates()
+    scan_tags::<false, _, _, _>(tags).tight_candidates()
 }
 
 /// Evaluate conservative Overture Base root candidacy for an OSM element.
@@ -141,7 +141,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let scan = scan_tags(tags);
+    let scan = scan_tags::<true, _, _, _>(tags);
     let mut candidates = scan.broad_candidates();
 
     match kind {
@@ -166,7 +166,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let scan = scan_tags(tags);
+    let scan = scan_tags::<false, _, _, _>(tags);
     let mut candidates = scan.tight_candidates();
 
     match kind {
@@ -201,7 +201,15 @@ where
     tight_base_root_candidates(kind, tags).any()
 }
 
-fn scan_tags<I, K, V>(tags: I) -> TagScan
+/// Scan tags once, collecting only the flags the requested predicate reads.
+///
+/// `BROAD` gates the four fields that only [`TagScan::broad_candidates`]
+/// consumes. The tight predicate runs on every node and way of the input, so
+/// leaving the broad key lists and value matches out of that instantiation
+/// removes roughly half the per-tag comparisons from the hot path. There is no
+/// early exit: `building`, `highway`, `golf`, and `leisure` are negative gates,
+/// so a later tag can still retract a theme.
+fn scan_tags<const BROAD: bool, I, K, V>(tags: I) -> TagScan
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -213,70 +221,15 @@ where
         let key = key.as_ref();
         let value = value.as_ref();
 
-        scan.infrastructure_key |= is_infrastructure_key(key);
-        scan.land_use_key |= is_land_use_key(key);
         scan.infrastructure_rule_anchor |= is_infrastructure_rule_anchor(key, value);
         scan.land_use_rule_anchor |= is_land_use_rule_anchor(key, value);
         scan.land_rule_anchor |= is_land_rule_anchor(key, value);
         scan.water_rule_anchor |= is_water_rule_anchor(key, value);
 
-        match key {
-            // Spark's `IS NOT NULL` checks are key-presence checks for OSM's
-            // non-null string values, including an empty string.
-            "natural" | "surface" | "landcover" => scan.land_positive = true,
-            "landuse" if value == "forest" => scan.land_positive = true,
-            "place" if matches!(value, "archipelago" | "island" | "islet") => {
-                scan.land_positive = true;
-            }
-            "geological" if matches!(value, "meteor_crater" | "volcanic_caldera_rim") => {
-                scan.land_positive = true;
-            }
-            _ => {}
-        }
-
-        match key {
-            "water" | "basin" => scan.water_positive = true,
-            "natural"
-                if matches!(
-                    value,
-                    "bay"
-                        | "blowhole"
-                        | "cape"
-                        | "geyser"
-                        | "hot_spring"
-                        | "shoal"
-                        | "spring"
-                        | "strait"
-                        | "water"
-                ) =>
-            {
-                scan.water_positive = true;
-            }
-            "landuse" if matches!(value, "basin" | "reservoir" | "salt_pond") => {
-                scan.water_positive = true;
-            }
-            "leisure" if value == "swimming_pool" => scan.water_positive = true,
-            "reservoir_type" if value == "sewage" => scan.water_positive = true,
-            "place" if matches!(value, "sea" | "ocean") => scan.water_positive = true,
-            "waterway"
-                if matches!(
-                    value,
-                    "canal"
-                        | "ditch"
-                        | "dock"
-                        | "drain"
-                        | "fairway"
-                        | "fish_pass"
-                        | "river"
-                        | "riverbank"
-                        | "stream"
-                        | "tidal_channel"
-                        | "waterfall"
-                ) =>
-            {
-                scan.water_positive = true;
-            }
-            _ => {}
+        if BROAD {
+            scan.infrastructure_key |= is_infrastructure_key(key);
+            scan.land_use_key |= is_land_use_key(key);
+            scan_broad_positives(&mut scan, key, value);
         }
 
         match key {
@@ -297,6 +250,70 @@ where
     }
 
     scan
+}
+
+/// The `land` and `water` value matches that only the broad audit predicate
+/// reads. Extracted so the tight instantiation of [`scan_tags`] never emits
+/// them.
+fn scan_broad_positives(scan: &mut TagScan, key: &str, value: &str) {
+    match key {
+        // Spark's `IS NOT NULL` checks are key-presence checks for OSM's
+        // non-null string values, including an empty string.
+        "natural" | "surface" | "landcover" => scan.land_positive = true,
+        "landuse" if value == "forest" => scan.land_positive = true,
+        "place" if matches!(value, "archipelago" | "island" | "islet") => {
+            scan.land_positive = true;
+        }
+        "geological" if matches!(value, "meteor_crater" | "volcanic_caldera_rim") => {
+            scan.land_positive = true;
+        }
+        _ => {}
+    }
+
+    match key {
+        "water" | "basin" => scan.water_positive = true,
+        "natural"
+            if matches!(
+                value,
+                "bay"
+                    | "blowhole"
+                    | "cape"
+                    | "geyser"
+                    | "hot_spring"
+                    | "shoal"
+                    | "spring"
+                    | "strait"
+                    | "water"
+            ) =>
+        {
+            scan.water_positive = true;
+        }
+        "landuse" if matches!(value, "basin" | "reservoir" | "salt_pond") => {
+            scan.water_positive = true;
+        }
+        "leisure" if value == "swimming_pool" => scan.water_positive = true,
+        "reservoir_type" if value == "sewage" => scan.water_positive = true,
+        "place" if matches!(value, "sea" | "ocean") => scan.water_positive = true,
+        "waterway"
+            if matches!(
+                value,
+                "canal"
+                    | "ditch"
+                    | "dock"
+                    | "drain"
+                    | "fairway"
+                    | "fish_pass"
+                    | "river"
+                    | "riverbank"
+                    | "stream"
+                    | "tidal_channel"
+                    | "waterfall"
+            ) =>
+        {
+            scan.water_positive = true;
+        }
+        _ => {}
+    }
 }
 
 fn is_infrastructure_key(key: &str) -> bool {
@@ -722,6 +739,39 @@ fn is_water_rule_anchor(key: &str, value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_tight_scan_keeps_every_field_the_tight_predicate_reads() {
+        // scan_tags::<false> skips broad-only work. Any shared flag it drops
+        // would silently change the pinned Base selection, so compare the two
+        // instantiations directly on everything tight_candidates() consumes.
+        let cases: [&[(&str, &str)]; 8] = [
+            &[("building", "yes"), ("landuse", "forest")],
+            &[("building", "no"), ("landuse", "residential")],
+            &[("natural", "coastline")],
+            &[("natural", "water"), ("highway", "path")],
+            &[("waterway", "river"), ("leisure", "park")],
+            &[("aeroway", "runway"), ("golf", "fairway")],
+            &[("type", "multipolygon"), ("natural", "wood")],
+            &[],
+        ];
+
+        for tags in cases {
+            let broad = scan_tags::<true, _, _, _>(tags.iter().copied());
+            let tight = scan_tags::<false, _, _, _>(tags.iter().copied());
+            assert_eq!(
+                broad.tight_candidates(),
+                tight.tight_candidates(),
+                "tight verdict diverged for {tags:?}"
+            );
+            assert_eq!(broad.relation_geometry_type, tight.relation_geometry_type);
+            assert_eq!(broad.building_present, tight.building_present);
+            assert_eq!(broad.building_is_no, tight.building_is_no);
+            assert_eq!(broad.highway_present, tight.highway_present);
+            assert_eq!(broad.golf_present, tight.golf_present);
+            assert_eq!(broad.leisure_present, tight.leisure_present);
+        }
+    }
     use super::*;
     use std::collections::HashMap;
 

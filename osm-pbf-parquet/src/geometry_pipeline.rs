@@ -35,7 +35,7 @@ use url::Url;
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geometry::{
     CoordinateE7, WayGeometryType, encode_coordinate_point_wkb, encode_relation_way_linestring_wkb,
-    encode_resolved_way_wkb, resolve_way_coordinates,
+    encode_resolved_way_wkb, relation_way_linestring_is_publishable, resolve_way_coordinates,
 };
 use crate::geometry_input::GeometryInput;
 use crate::geometry_sidecar::{GeometryPartition, GeometrySidecarOptions, GeometrySidecarWriter};
@@ -1388,9 +1388,12 @@ async fn process_geometry_block(
                 stats.missing_way_refs += missing;
 
                 if emit_relation_input {
-                    let geometry = encode_relation_way_linestring_wkb(&points);
+                    // The store keeps packed coordinates, not WKB, and inline
+                    // layouts publish no relation_way partition. Encoding is
+                    // therefore deferred to the one layout that writes it.
+                    let publishable = relation_way_linestring_is_publishable(&points);
                     if let Some(store) = relation_way_store.as_deref_mut() {
-                        let input = if geometry.is_some() {
+                        let input = if publishable {
                             RelationWayInput::Coordinates(&points)
                         } else {
                             RelationWayInput::Null
@@ -1400,18 +1403,12 @@ async fn process_geometry_block(
                         })?;
                     }
                     stats.relation_member_ways += 1;
-                    match geometry {
-                        Some(geometry) => {
-                            if let Some(writer) = relation_way_writer.as_deref_mut() {
-                                writer.add(way.id(), Some(&geometry.wkb))?;
-                            }
-                        }
-                        None => {
-                            stats.null_relation_member_ways += 1;
-                            if let Some(writer) = relation_way_writer.as_deref_mut() {
-                                writer.add(way.id(), None)?;
-                            }
-                        }
+                    if !publishable {
+                        stats.null_relation_member_ways += 1;
+                    }
+                    if let Some(writer) = relation_way_writer.as_deref_mut() {
+                        let geometry = encode_relation_way_linestring_wkb(&points);
+                        writer.add(way.id(), geometry.as_ref().map(|it| it.wkb.as_slice()))?;
                     }
                 }
 

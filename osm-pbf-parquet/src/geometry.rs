@@ -201,13 +201,22 @@ where
     })
 }
 
+/// Whether [`encode_relation_way_linestring_wkb`] would return geometry.
+///
+/// Callers that only need the null/non-null distinction, such as the inline
+/// layouts that never publish a `type=relation_way` partition, use this to
+/// avoid encoding WKB they would immediately drop.
+pub fn relation_way_linestring_is_publishable(points: &[CoordinateE7]) -> bool {
+    points.len() > 1
+}
+
 /// Encode the raw resolved LineString consumed by Overture relation assembly.
 ///
 /// This deliberately ignores area tags: the planet relation path consumes
 /// the pre-polygonized way LineString, even when the same way is emitted as a
 /// Polygon in the ordinary way partition.
 pub fn encode_relation_way_linestring_wkb(points: &[CoordinateE7]) -> Option<EncodedWayGeometry> {
-    if points.len() <= 1 {
+    if !relation_way_linestring_is_publishable(points) {
         return None;
     }
     Some(EncodedWayGeometry {
@@ -295,6 +304,23 @@ fn write_coordinate(wkb: &mut Vec<u8>, coordinate: CoordinateE7) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_publishable_predicate_agrees_with_the_relation_way_encoder() {
+        // The way loop uses the predicate to skip encoding WKB it would drop.
+        // If the two ever disagree, relation-member null accounting silently
+        // stops matching the published type=relation_way partition.
+        let a = CoordinateE7::from_e7(10, 20).unwrap();
+        let b = CoordinateE7::from_e7(30, 40).unwrap();
+        for points in [vec![], vec![a], vec![a, b], vec![a, b, a]] {
+            assert_eq!(
+                relation_way_linestring_is_publishable(&points),
+                encode_relation_way_linestring_wkb(&points).is_some(),
+                "disagreement for {} points",
+                points.len()
+            );
+        }
+    }
     use super::*;
 
     fn coordinate(lon: f64, lat: f64) -> CoordinateE7 {

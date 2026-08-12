@@ -39,7 +39,7 @@
 //! is the compatibility target—is a deployment decision, not a stitching
 //! detail.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
@@ -222,32 +222,50 @@ where
     }
 
     // Match `_merge_lines`: seed from the end (highest remaining member
-    // position), then scan targets from the beginning (lowest position).
-    while let Some(mut current_line) = open_lines.pop() {
+    // position), then join the lowest-positioned line that shares the open
+    // chain's end.
+    //
+    // The reference rescans the whole candidate list per join, which is
+    // quadratic in member count; the Gulf of Maine relation alone carries
+    // 5,121 ways. An endpoint index picks the same line in log time: an open
+    // line has distinct first and last points, so it can match the chain end
+    // in only one orientation, and taking the lowest surviving index
+    // reproduces the reference's ascending scan exactly. Consumed lines are
+    // tombstoned rather than removed so surviving indices keep their original
+    // relative order.
+    let mut open_lines: Vec<Option<Vec<CoordinateE7>>> = open_lines.into_iter().map(Some).collect();
+    let mut endpoints: HashMap<u64, BTreeSet<usize>> = HashMap::new();
+    for (index, line) in open_lines.iter().enumerate() {
+        let line = line.as_ref().expect("every line starts unconsumed");
+        register_endpoints(&mut endpoints, line, index);
+    }
+
+    for seed in (0..open_lines.len()).rev() {
+        let Some(mut current_line) = open_lines[seed].take() else {
+            continue;
+        };
+        unregister_endpoints(&mut endpoints, &current_line, seed);
+
         loop {
             let current_end = *current_line
                 .last()
                 .expect("non-null relation-way lines have at least two points");
-            let Some((target_index, reverse)) =
-                open_lines.iter().enumerate().find_map(|(index, target)| {
-                    if target.first() == Some(&current_end) {
-                        Some((index, false))
-                    } else if target.last() == Some(&current_end) {
-                        Some((index, true))
-                    } else {
-                        None
-                    }
-                })
+            let Some(target_index) = endpoints
+                .get(&current_end.pack())
+                .and_then(|indices| indices.iter().next().copied())
             else {
                 break;
             };
+            let target = open_lines[target_index]
+                .take()
+                .expect("the endpoint index only holds unconsumed lines");
+            unregister_endpoints(&mut endpoints, &target, target_index);
 
-            let target = open_lines.remove(target_index);
-            if reverse {
+            if target.first() == Some(&current_end) {
+                current_line.extend(target.iter().skip(1).copied());
+            } else {
                 current_line.extend(target.iter().rev().skip(1).copied());
                 stats.reversed_joins += 1;
-            } else {
-                current_line.extend(target.iter().skip(1).copied());
             }
             stats.joins += 1;
         }
@@ -264,12 +282,11 @@ where
     }
 
     let mut rings = Vec::new();
+    let mut distinct = HashSet::new();
     for line in merged_lines {
-        let unique_count = line
-            .iter()
-            .map(|coordinate| coordinate.pack())
-            .collect::<HashSet<_>>()
-            .len();
+        distinct.clear();
+        distinct.extend(line.iter().map(|coordinate| coordinate.pack()));
+        let unique_count = distinct.len();
         if line.len() - unique_count == 1 {
             rings.push(RelationRing { coordinates: line });
         } else {
@@ -292,6 +309,41 @@ where
         outcome,
         stats,
     })
+}
+
+/// Register both ends of an open line so the stitch can find it by endpoint.
+///
+/// Open lines have distinct first and last points, so the two keys differ.
+fn register_endpoints(
+    endpoints: &mut HashMap<u64, BTreeSet<usize>>,
+    line: &[CoordinateE7],
+    index: usize,
+) {
+    for endpoint in endpoint_keys(line) {
+        endpoints.entry(endpoint).or_default().insert(index);
+    }
+}
+
+/// Withdraw a line from the endpoint index once it has been consumed.
+fn unregister_endpoints(
+    endpoints: &mut HashMap<u64, BTreeSet<usize>>,
+    line: &[CoordinateE7],
+    index: usize,
+) {
+    for endpoint in endpoint_keys(line) {
+        if let Some(indices) = endpoints.get_mut(&endpoint) {
+            indices.remove(&index);
+            if indices.is_empty() {
+                endpoints.remove(&endpoint);
+            }
+        }
+    }
+}
+
+fn endpoint_keys(line: &[CoordinateE7]) -> impl Iterator<Item = u64> {
+    let first = line.first().copied();
+    let last = line.last().copied();
+    [first, last].into_iter().flatten().map(CoordinateE7::pack)
 }
 
 /// Decode the exact 2D WKB LineString contract written by `relation_way`.
@@ -681,5 +733,164 @@ mod tests {
             decode_relation_way_linestring_wkb(&invalid),
             Err(RelationWayWkbError::InvalidCoordinate { index: 0 })
         );
+    }
+
+    /// The stitch and ring derivation exactly as the Overture UDF expresses
+    /// them: rescan every remaining line from the start on each join. Kept as
+    /// a test oracle so the endpoint-indexed implementation cannot drift.
+    fn reference_rings(
+        lines: Vec<Vec<CoordinateE7>>,
+    ) -> (Option<Vec<Vec<CoordinateE7>>>, usize, usize) {
+        let mut merged = Vec::new();
+        let mut open_lines = Vec::new();
+        for line in lines {
+            if line.first() == line.last() {
+                if line.len() > 3 {
+                    merged.push(line);
+                }
+            } else {
+                open_lines.push(line);
+            }
+        }
+
+        let (mut joins, mut reversed) = (0usize, 0usize);
+        while let Some(mut current_line) = open_lines.pop() {
+            loop {
+                let current_end = *current_line.last().unwrap();
+                let found = open_lines.iter().enumerate().find_map(|(index, target)| {
+                    if target.first() == Some(&current_end) {
+                        Some((index, false))
+                    } else if target.last() == Some(&current_end) {
+                        Some((index, true))
+                    } else {
+                        None
+                    }
+                });
+                let Some((target_index, reverse)) = found else {
+                    break;
+                };
+                let target = open_lines.remove(target_index);
+                if reverse {
+                    current_line.extend(target.iter().rev().skip(1).copied());
+                    reversed += 1;
+                } else {
+                    current_line.extend(target.iter().skip(1).copied());
+                }
+                joins += 1;
+            }
+            if current_line.len() > 3 && current_line.first() == current_line.last() {
+                merged.push(current_line);
+            } else {
+                return (None, joins, reversed);
+            }
+        }
+
+        let mut rings = Vec::new();
+        for line in merged {
+            let unique_count = line
+                .iter()
+                .map(|coordinate| coordinate.pack())
+                .collect::<HashSet<_>>()
+                .len();
+            if line.len() - unique_count == 1 {
+                rings.push(line);
+            } else {
+                rings.extend(split_cycles(line));
+            }
+        }
+        (Some(rings), joins, reversed)
+    }
+
+    #[test]
+    fn the_endpoint_index_reproduces_the_reference_stitch_exactly() {
+        // Coordinates come from a deliberately small pool so that three or
+        // more line ends routinely meet at one vertex. That is the only
+        // situation in which "lowest surviving index" is distinguishable from
+        // any other choice, and it is exactly what touching rings produce.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+
+        let pool: Vec<CoordinateE7> = (0..7)
+            .map(|vertex| CoordinateE7::from_e7(vertex * 1_000, vertex * 2_000).unwrap())
+            .collect();
+
+        let mut closed_cases = 0;
+        let mut split_cases = 0;
+        for case in 0..12_000 {
+            let line_count = 2 + next(6);
+            let mut lines: Vec<Vec<CoordinateE7>> = Vec::new();
+            for _ in 0..line_count {
+                let point_count = 2 + next(4);
+                let mut line: Vec<CoordinateE7> =
+                    (0..point_count).map(|_| pool[next(pool.len())]).collect();
+                // Reject adjacent duplicates: upstream way geometry never has
+                // them, and they are not what this stage is being tested for.
+                line.dedup();
+                if line.len() >= 2 {
+                    lines.push(line);
+                }
+            }
+            if lines.len() < 2 {
+                continue;
+            }
+
+            let members: Vec<RelationWayMemberRef<'_>> = (0..lines.len())
+                .map(|index| RelationWayMemberRef {
+                    way_id: index as i64,
+                    position: index,
+                    role: None,
+                })
+                .collect();
+            let borrowed = lines.clone();
+            let assembly = assemble_relation_rings(1, members, |way_id| {
+                borrowed.get(way_id as usize).map(Vec::as_slice)
+            })
+            .expect("every generated line has at least two points");
+
+            let (expected, joins, reversed) = reference_rings(lines);
+            match (expected, assembly.outcome) {
+                (None, RelationRingOutcome::Null(reason)) => {
+                    assert_eq!(
+                        reason,
+                        NullRelationGeometryReason::UnclosedLinework,
+                        "case {case}"
+                    );
+                }
+                (Some(expected), RelationRingOutcome::Null(reason)) if expected.is_empty() => {
+                    assert_eq!(
+                        reason,
+                        NullRelationGeometryReason::NoClosedRings,
+                        "case {case}"
+                    );
+                }
+                (Some(expected), RelationRingOutcome::Rings(rings)) => {
+                    closed_cases += 1;
+                    let actual: Vec<Vec<CoordinateE7>> =
+                        rings.into_iter().map(|ring| ring.coordinates).collect();
+                    if actual.len() > 1 {
+                        split_cases += 1;
+                    }
+                    assert_eq!(actual, expected, "ring coordinates diverged in case {case}");
+                    assert_eq!(assembly.stats.joins, joins, "join count, case {case}");
+                    assert_eq!(
+                        assembly.stats.reversed_joins, reversed,
+                        "reversed joins, case {case}"
+                    );
+                }
+                (expected, actual) => {
+                    panic!("case {case} disagreed: reference {expected:?} vs {actual:?}")
+                }
+            }
+        }
+
+        // Guard the guard: a generator that stopped producing closed linework
+        // would make every assertion above vacuous.
+        assert!(closed_cases > 200, "only {closed_cases} cases closed");
+        assert!(split_cases > 10, "only {split_cases} cases split cycles");
     }
 }
