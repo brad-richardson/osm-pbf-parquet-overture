@@ -1,6 +1,6 @@
 //! Reopenable object-store input and PBF blob-boundary discovery.
 //!
-//! A type-sorted PBF has no footer index. Base-profile relation selection
+//! A type-sorted PBF has no footer index. Relation dependency selection
 //! therefore starts near EOF, resynchronizes to a validated blob framing
 //! boundary, and widens backward until it observes a pre-relation element.
 //! This module only locates framing boundaries; element-order proof belongs to

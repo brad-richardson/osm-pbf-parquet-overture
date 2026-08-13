@@ -187,7 +187,7 @@ impl fmt::Display for IOverlayRelationTopologyError {
 
 impl Error for IOverlayRelationTopologyError {}
 
-/// Repair and XOR stitched relation rings with the experimental pure-Rust
+/// Repair and XOR stitched relation rings with the pure-Rust
 /// backend, returning little-endian 2D WKB or null when the result is empty.
 pub fn build_relation_polygon_i_overlay(
     rings: &[RelationRing],

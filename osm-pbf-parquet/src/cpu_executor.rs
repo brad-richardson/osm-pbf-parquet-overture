@@ -2,7 +2,7 @@
 //!
 //! Tokio remains the async I/O and orchestration runtime. PBF decode, Parquet
 //! encode/compression, way construction, and relation topology all run on this
-//! one Rayon pool. The production CLI runs its single-thread Tokio reactor and
+//! one Rayon pool. The geometry CLI runs its single-thread Tokio reactor and
 //! ordered coordinator inside one Rayon worker, so `--worker-threads=N` bounds
 //! the coordinator plus background CPU work to N threads total.
 

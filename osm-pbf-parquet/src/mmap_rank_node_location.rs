@@ -1,6 +1,6 @@
 //! Fixed ID-sharded, presence-plus-rank node-coordinate storage.
 //!
-//! The production layout uses 2^28 possible IDs per occupied shard. Each shard
+//! The planet layout uses 2^28 possible IDs per occupied shard. Each shard
 //! has a one-bit presence map, a cumulative rank every 512 IDs, and one packed
 //! [`CoordinateE7`] per present ID. Sorted inserts append coordinates in rank
 //! order; after [`NodeLocationStore::freeze`], lookups use read-only mmaps.

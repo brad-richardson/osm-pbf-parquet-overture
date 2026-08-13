@@ -59,7 +59,7 @@ pub const OVERTURE_RELATION_PRECISION_DIGITS: u8 = 7;
 ///
 /// `role == None` models Spark's null member role. The reference coalesces it
 /// to the empty string, so it is eligible. Geometry is deliberately supplied
-/// by a separate way-ID lookup to model the relation-way sidecar join and to
+/// by a separate way-ID lookup to model the relation-way store join and to
 /// make duplicate-way behavior unambiguous.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelationWayMemberRef<'a> {
@@ -73,7 +73,7 @@ pub struct RelationWayMemberRef<'a> {
 /// Values passed to [`assemble_prefiltered_relation_rings`] must be in source
 /// member order, must exclude `subarea`, and must contain each way ID at most
 /// once. `None` represents a missing way or null relation-way geometry. This
-/// form lets the production pipeline transfer decoded store values directly
+/// form lets the geometry pipeline transfer decoded store values directly
 /// into ring assembly without another lookup, sort, deduplication, or copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnedRelationWayLine {
@@ -114,7 +114,7 @@ pub struct RelationRingAssemblyStats {
     pub subarea_members_skipped: usize,
     /// Repeated eligible way IDs discarded after sorting by member position.
     pub duplicate_way_members_skipped: usize,
-    /// Unique eligible way IDs with no non-null relation-way sidecar geometry.
+    /// Unique eligible way IDs with no non-null relation-way geometry.
     pub missing_way_geometries: usize,
     /// Non-null raw LineStrings consumed after filtering and deduplication.
     pub input_lines: usize,
@@ -138,7 +138,7 @@ pub struct RelationRingAssembly {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelationTopologyError {
     /// The current relation-way producer writes null for fewer than two points,
-    /// so a non-null value this short violates the sidecar contract.
+    /// so a non-null value this short violates the relation-way contract.
     WayLineTooShort {
         relation_id: i64,
         way_id: i64,
@@ -165,7 +165,7 @@ impl Error for RelationTopologyError {}
 
 /// Assemble E7 rings using Overture's current direct-member semantics.
 ///
-/// `line_for_way` models the inner join to the raw `relation_way` sidecar. It
+/// `line_for_way` models the lookup into the retained relation-way store. It
 /// is invoked once for each unique, eligible way ID, in ascending member
 /// position. `None` is ignored exactly like a missing row or null geometry in
 /// the reference join.
@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_non_null_sidecar_line_is_an_error() {
+    fn invalid_non_null_relation_way_line_is_an_error() {
         let one = [c(0, 0)];
         assert_eq!(
             assemble_relation_rings(105, [member(9, 0, None)], |_| Some(&one)),
@@ -822,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_wkb_roundtrips_at_e7() {
+    fn relation_way_wkb_roundtrips_at_e7() {
         let points = vec![c(-691_234_568, 447_654_321), c(-691_234_560, 447_654_329)];
         let wkb = encode_relation_way_linestring_wkb(&points).unwrap().wkb;
         assert_eq!(decode_relation_way_linestring_wkb(&wkb).unwrap(), points);

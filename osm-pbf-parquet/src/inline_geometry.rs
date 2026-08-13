@@ -1,7 +1,7 @@
 //! Streaming GeoParquet writer for raw OSM rows with inline geometry.
 //!
-//! This is the wide-output counterpart to `geometry_sidecar`: every emitted
-//! row preserves the existing raw OSM Arrow schema and appends nullable WKB.
+//! Every emitted row preserves the existing raw OSM Arrow schema and appends
+//! nullable WKB.
 //! Ways and relations also append a nullable row-level bounding box. Points
 //! retain only their existing `lon` and `lat` columns, avoiding redundant
 //! doubles per node. Engines can use those columns' ordinary Parquet

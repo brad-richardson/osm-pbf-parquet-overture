@@ -1,10 +1,9 @@
 //! Shared WKB validation, bounds, and GeoParquet metadata for the geometry
 //! writers.
 //!
-//! Both output layouts must agree byte-for-byte on what counts as valid 2D
-//! WKB, on the bounds derived from it, and on the GeoParquet 1.1 metadata
-//! written into the file footer. Keeping one implementation is what makes
-//! "the sidecar and inline files describe the same geometry" checkable.
+//! Geometry encoders and the inline writer must agree byte-for-byte on valid
+//! 2D WKB, derived bounds, and the GeoParquet 1.1 footer metadata. Keeping one
+//! implementation makes that contract directly testable.
 
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 
