@@ -11,12 +11,13 @@ type=way/*.parquet       raw columns + LineString/Polygon WKB nullable + bbox
 type=relation/*.parquet  raw columns + Polygon/MultiPolygon WKB nullable + bbox
 ```
 
-Node and way output contains every raw row; there is no feature-selection
-profile. Relation topology currently remains an explicit region-scale option
-and emits selected `type=boundary|multipolygon` roots. It does not yet preserve
-non-geometry relation rows; that is the next bounded streaming relation change.
-Direct relation-member way coordinates remain private local scratch and are
-never published as `type=relation_way`.
+Node, way, and relation output contains every raw row; there is no
+feature-selection profile. Relation geometry remains an explicit option: when
+disabled all relation geometries are null, and when enabled selected
+`type=boundary|multipolygon` roots receive Polygon/MultiPolygon geometry while
+every other relation row remains present with null geometry. Direct
+relation-member way coordinates are private local scratch and are never
+published as `type=relation_way`.
 
 Every writer emits real GeoParquet metadata and omits `crs`, invoking
 GeoParquet's OGC:CRS84 default. The Sedona
@@ -26,9 +27,11 @@ reference sets this writer option explicitly; its SRID-0 default would emit
 The binary reads a `Sort.Type_then_ID` PBF once, stores node coordinates in the
 selected sparse or mmap-rank backend, writes node Points, freezes the index at
 the first way, resolves and encodes ways in parallel without globally exploding
-refs, and stops the forward reader at the relation section. When topology is
-enabled, the retained tail prescan drives the subsequent relation phase.
-DuckDB, Spark, GEOS, and Python are not in its production path.
+refs, then streams the relation suffix in fixed-size ordered chunks. When
+topology is enabled, a dependency-only tail prescan identifies the way
+linework to retain; selected roots are reconstructed from the forward stream
+instead of being retained by the prescan. DuckDB, Spark, GEOS, and Python are
+not in its production path.
 
 ```bash
 cargo build --release --bin osm-pbf-geometry
@@ -38,7 +41,7 @@ target/release/osm-pbf-geometry \
   --node-memory-mb 4096
 ```
 
-### Region-scale relation topology
+### Bounded relation topology
 
 Selected relations have `type=boundary|multipolygon`. Only their direct way
 members are dependencies; exact lowercase `subarea` is excluded, repeated way
@@ -53,8 +56,7 @@ prescanned in full; on a type-sorted planet this is intended to touch only the
 relation tail plus a small part of the way section. The forward pass still
 retains every node coordinate because every way is part of the public output.
 
-For the first end-to-end relation experiment, provide an explicit local
-scratch parent:
+Provide an explicit local scratch parent when relation topology is enabled:
 
 ```bash
 target/release/osm-pbf-geometry \
@@ -77,10 +79,14 @@ precision reduction, buffering, and symmetric difference. Keep
 `--keep-relation-store` only when the frozen scratch artifact is itself under
 investigation; otherwise its unique child is removed after telemetry.
 
-This first topology implementation is region-scale. The relation-tail prescan
-retains selected root tags and members as Rust objects in memory. Millions of
-planet roots need the planned bounded same-stream relation phase before the
-topology flag should be treated as a planet architecture.
+The prescan retains only the sorted, deduplicated dependency way IDs and its
+counters. The forward relation suffix reconstructs at most 256 owned raw roots
+at a time, computes selected topology with an indexed ordered collect, and
+writes selected and ordinary rows in original ID order. Peak root/WKB memory is
+therefore bounded by one decoded PBF block plus one 256-row chunk rather than
+the total relation count. The integration fixture crosses 78 such boundaries,
+mixes 10,000 selected with 10,000 ordinary rows, forces Parquet file rotation,
+and requires byte-identical output at one and eight topology workers.
 
 Compare the inline relation partition with the Sedona GeoParquet reference
 using the relation-specific topology validator. The candidate may contain the
@@ -1216,9 +1222,10 @@ JTS noding semantics, which is the dependency this tool exists to remove.
 `validate_relations.py --geometry-tolerance 1e-7` is the gate; the strict
 `ST_Equals` count stays reported so the difference remains visible.
 
-What is still not claimed: planet scale. Relation assembly keeps selected
-roots in memory after the tail prescan, so it needs a bounded root spool
-before a planet run. That is a scale limit, not a correctness one.
+At the time of this measurement, planet scale was not claimed because relation
+assembly retained selected roots after the tail prescan. The bounded
+same-stream relation phase described later has since removed that scale limit;
+a full planet topology run is still unmeasured.
 
 ## Poland baseline, and why Maine ranks optimizations wrong (2026-08-12)
 
@@ -1450,7 +1457,12 @@ connectors from nodes shared between ways, so the node table is a published
 product, not an intermediate. Its way predicate is `ALLOWED_HIGHWAY_TAG_VALUES`
 (25 values) union any `railway` union `route=ferry`, linestrings only.
 
-## Relation roots are the planet completion blocker (2026-08-12)
+## Relation roots were the planet completion blocker (2026-08-12, resolved 2026-08-13)
+
+This section records the failure analysis that motivated the bounded relation
+phase. The production path now implements that phase: dependency discovery
+retains no roots, the ordered forward stream emits every raw relation row, and
+only one fixed 256-row topology chunk is owned at a time.
 
 **First, a scoping correction.** The killed planet run ran with
 `relation_topology: false`, so it retained nothing and produced no relation
@@ -1484,32 +1496,28 @@ Not the problem: member way linework is already fully on disk in
 `RelationWayStore`, mmapped and shared across topology workers. Only root
 metadata stayed in RAM.
 
-**The fix is a re-scan, not a spool.** `BasePrescan.start_offset` already
-records a proven blob boundary for the relation tail and `GeometryInput` is
-reopenable and seekable, so the relation phase can re-open there and stream the
-tail again. Resident memory drops to one block; no scratch, no new on-disk
-format. The trap: `OwnedInlineRow::from_relation` and `from_selected_relation`
-are **not** equivalent -- for a relation with no user one yields `Some("")` and
-the other `None`, and roles differ -- so roots must be rebuilt through
-`consider`/`from_selected_relation` or the inline `user` column changes.
+**Implemented shape.** `BasePrescan.start_offset` proves the dependency scan
+covers the complete relation tail, but production retains only its sorted,
+deduplicated way-ID set. The normal forward reader is no longer stopped at the
+first relation: it freezes the node/relation-way stores and continues through
+the same owned block and all later blocks, rebuilding selected roots in bounded
+chunks. That avoids both an all-root heap and a third tail read. No root spool
+or new on-disk format is needed. The `OwnedInlineRow::from_relation` versus
+`from_selected_relation` missing-user mismatch was fixed and has an integration
+assertion: both selected and ordinary rows encode absent users as non-null empty
+strings.
 
 Free win already applied: `required_way_ids` held ~512 MB with ~254 MB pure
 slack, because `dedup()` moves the length but never the capacity.
 
-**Status: unmeasured.** Mechanism, code path, and per-root byte estimate are
-known; nobody has run planet relations. 12-16 GB may well be absorbed fine.
-
-**Prerequisite before touching this path.**
+**Verification completed.**
 `relation_topology_output_bytes_do_not_depend_on_workers`
-(`tests/geometry_pipeline.rs`) runs a 2-relation, 4-way fixture against
-`RELATION_TOPOLOGY_CHUNK_RELATIONS = 256`. One chunk, and the
-`relation_index % 4096` rotation never fires. It passes against an
-implementation that reverses chunk order, drops every chunk after the first, or
-never rotates a file. It is the only guard on the relation path and it cannot
-currently fail. Fix it -- chunk size as a flag, a >=10,000-root fixture, and
-non-vacuity assertions on file and chunk counts -- before changing anything
-here. This is the fourth test in this project found to pass against a
-deliberately broken implementation.
+(`tests/geometry_pipeline.rs`) now writes 20,000 interleaved rows: 10,000 real
+multipolygon roots and 10,000 ordinary relations. It crosses 78 fixed chunks,
+forces more than one relation Parquet file, asserts the exact ascending ID
+sequence, and compares one-worker and eight-worker datasets byte for byte. The
+small fixture separately checks a valid root, a dangling selected root, and an
+ordinary relation plus topology-row/null-row telemetry.
 
 ## Writer pipeline plus per-way encode: way phase -81% (2026-08-12)
 
@@ -1584,10 +1592,56 @@ rotation. A lower-level oracle also compares widths one and four directly with
 Arrow's stock `AsyncArrowWriter` across a batch that splits row groups.
 
 The same consolidation removed experimental choices from the production
-binary. `osm-pbf-geometry` now always emits complete inline node/way rows and
-always uses the measured parallel way implementation. The sidecar layout,
-Overture Base feature profile, sorted-ref prefetch, serial-way switch,
-dependency-only report, and node-index-only report are no longer CLI branches.
-Their modules and measurements remain available as benchmark/reference
-material. Sparse versus mmap-rank and the real memory, scratch, compression,
-decode, and file-shaping controls remain.
+binary. `osm-pbf-geometry` now always emits complete inline node, way, and
+relation rows and always uses the measured parallel way implementation. The
+sidecar layout, Overture Base feature profile, sorted-ref prefetch, serial-way
+switch, dependency-only report, and node-index-only report are no longer CLI
+branches. Their modules and measurements remain available as
+benchmark/reference material. Sparse versus mmap-rank, the relation-topology
+enhancement, and the real memory, scratch, compression, decode, and
+file-shaping controls remain.
+
+A final controlled Poland run before enabling the bounded relation suffix used
+the same 6 GiB/no-swap systemd scope, mmap-rank index, 12 workers, decode width
+8, and default batch/file sizes as the executor experiments. It completed in
+239.64 seconds (239.22 seconds internal), with a 4,968,644 KiB peak RSS,
+3,760,467 major faults, a 89.42-second node phase, and a 149.80-second way
+phase. The 16 GiB node/way output hash remained
+`af6327df0c893800d6f9afcd1cae7f843d0e3fbf9ac0dcc6a103000b33482634`.
+Against the all-partition Tokio sample it was 14.6% faster with 34% fewer major
+faults and roughly 10% lower RSS; against the width-four all-partition Rayon
+sample it was 6.3% faster with 14.4% fewer faults and 8.8% lower RSS. This
+closes the node-only writer choice rather than merely selecting it from a noisy
+uncapped run.
+
+## One geometry pool, deliberately separate from Tokio (2026-08-13)
+
+The remaining executor split was measured before attempting another
+unification. Two release binaries kept Tokio at 12 runtime/blocking threads and
+changed only the synchronous geometry pool from one to 12 workers. On two
+ABBA-style warm Maine samples, widening the geometry pool changed the way phase
+from a 3.375-second mean to 3.313 seconds (-1.8%) and total time from 9.026 to
+8.990 seconds (-0.4%). It cost about one extra CPU-second and doubled voluntary
+context switches. Maine is a resident sparse-index/writer-heavy workload, so
+this is evidence that pool overhead is small there, not evidence that the
+parallel path is unnecessary.
+
+The mixed relation fixture isolates the other pool consumer: 10,000 real
+topology roots interleaved with 10,000 ordinary rows, identical 12-thread Tokio
+configuration, two samples per width. Twelve geometry workers reduced mean
+relation time from 55.1 ms to 38.8 ms (-29.5%) and total time from 118.2 ms to
+104.0 ms (-12.0%). Outputs were byte-identical. More importantly, the capped
+Poland mmap-rank measurements above already show that parallel random lookups
+and per-way encoding are load-bearing at production scale; serializing that
+work is not viable.
+
+Rayon and Tokio also own different data shapes here. Decode and Parquet jobs
+move owned blobs or row groups into Tokio's `'static` blocking tasks. Way
+resolution and topology are indexed fork/join operations over borrowed decoded
+blocks, mutable positional buffers, and frozen mmap views. Moving those jobs to
+Tokio would first require copying/owning the block projections or a larger Arc
+refactor, increasing the capped path's working set merely to exchange one
+scheduler for another. No measurement justifies that change. The production
+consolidation instead reuses one explicitly sized Rayon pool for both sequential
+geometry phases, reports its width separately in telemetry, and keeps the
+Tokio blocking pool bounded at the same configured width.

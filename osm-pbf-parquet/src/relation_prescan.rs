@@ -121,6 +121,85 @@ pub struct SelectedRelation {
     pub ignored_relation_members: u64,
 }
 
+impl SelectedRelation {
+    /// Snapshot one already-selected relation for bounded, same-stream
+    /// topology construction.
+    ///
+    /// The dependency prescan deliberately retains no roots. When the ordered
+    /// forward reader reaches the relation section, this reconstructs exactly
+    /// the topology projection for one relation while also retaining its raw
+    /// columns for inline output. The projection must stay byte-for-byte
+    /// equivalent to the retained selector path; a unit test compares them.
+    pub fn from_relation(relation: &Relation<'_>) -> OsmPbfParquetResult<Self> {
+        let mut members = Vec::new();
+        let mut way_members = Vec::new();
+        let mut selected_way_ids = HashSet::new();
+        let mut ignored_node_members = 0u64;
+        let mut ignored_relation_members = 0u64;
+
+        for (position, member) in relation.members().enumerate() {
+            let role = member
+                .role()
+                .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
+            let member_type = match member.member_type {
+                RelMemberType::Node => {
+                    ignored_node_members += 1;
+                    SelectedRelationMemberType::Node
+                }
+                RelMemberType::Relation => {
+                    ignored_relation_members += 1;
+                    SelectedRelationMemberType::Relation
+                }
+                RelMemberType::Way => SelectedRelationMemberType::Way,
+            };
+            members.push(SelectedRelationMember {
+                member_type,
+                id: member.member_id,
+                role: role.to_owned(),
+            });
+
+            if member.member_type == RelMemberType::Way
+                && role != "subarea"
+                && selected_way_ids.insert(member.member_id)
+            {
+                way_members.push(DirectWayMember {
+                    id: member.member_id,
+                    position,
+                    role: role.to_owned(),
+                });
+            }
+        }
+
+        let info = relation.info();
+        let user = match info.user() {
+            Some(user) => Some(
+                user.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        Ok(Self {
+            id: relation.id(),
+            info: RelationInfoSnapshot {
+                version: info.version(),
+                timestamp_millis: info.milli_timestamp(),
+                changeset: info.changeset(),
+                uid: info.uid(),
+                user,
+                visible: info.visible(),
+            },
+            tags: relation
+                .tags()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+            members,
+            way_members,
+            ignored_node_members,
+            ignored_relation_members,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RelationDependencyStats {
     pub relations_seen: u64,
@@ -573,6 +652,36 @@ mod tests {
             full.dependencies.stats
         );
         assert_eq!(dependencies_only.stream, full.stream);
+    }
+
+    #[test]
+    fn same_stream_snapshot_matches_the_retained_prescan_projection() {
+        let payload = relation_block(vec![relation(
+            100,
+            "boundary",
+            &[
+                (10, MemberType::WAY, "outer"),
+                (11, MemberType::WAY, "subarea"),
+                (200, MemberType::RELATION, "subarea"),
+                (12, MemberType::NODE, "label"),
+                (10, MemberType::WAY, "OUTER"),
+                (13, MemberType::WAY, "Subarea"),
+            ],
+        )]);
+        let block = decode_data_block(payload);
+        let relation = block
+            .elements()
+            .find_map(|element| match element {
+                Element::Relation(relation) => Some(relation),
+                _ => None,
+            })
+            .expect("fixture relation");
+        let streamed = SelectedRelation::from_relation(&relation).unwrap();
+
+        let mut selector = RelationDependencySelector::new(|_: &Relation<'_>| true);
+        selector.consider(&relation).unwrap();
+        let retained = selector.finish().relations.pop().unwrap();
+        assert_eq!(streamed, retained);
     }
 
     #[test]

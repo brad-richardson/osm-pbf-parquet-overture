@@ -730,7 +730,7 @@ impl NodeLocationStore for MmapRankNodeLocationStore {
             locals.clear();
             locals.extend(node_ids.iter().filter_map(|&node_id| {
                 let unsigned = u64::try_from(node_id).ok()?;
-                (unsigned >> self.shard_bits == shard.index).then(|| unsigned & local_mask)
+                (unsigned >> self.shard_bits == shard.index).then_some(unsigned & local_mask)
             }));
             if !locals.is_empty() {
                 shard.prefetch(&locals, &mut scratch);

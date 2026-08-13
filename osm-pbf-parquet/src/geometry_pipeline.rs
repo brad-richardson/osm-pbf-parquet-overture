@@ -2,18 +2,14 @@
 //!
 //! This path is intentionally separate from the wide raw-Parquet transcode.
 //! It reads a `Sort.Type_then_ID` PBF once: node coordinates are indexed before
-//! ways and every raw node/way row is emitted immediately with geometry. The
-//! region-scale relation opt-in first range-reads the relation tail for direct
-//! member-way dependencies, keeps that linework in local scratch, and assembles
-//! selected `type=boundary|multipolygon` rows with the pure-Rust `i_overlay`
-//! backend. That backend is deterministic and agrees with Sedona to within the
-//! published E7 precision, but is not byte-identical to JTS.
-//!
-//! Relation assembly is intentionally region-scale: it keeps selected relation
-//! tags and members in memory after the tail prescan. A planet run needs a
-//! bounded streaming relation phase before this becomes its planet topology
-//! architecture. Until then, relation output contains selected geometry roots,
-//! not every raw relation row.
+//! ways and every raw node/way row is emitted immediately with geometry. Every
+//! raw relation row follows in a bounded same-stream suffix. The topology
+//! opt-in first range-reads that suffix for only the direct member-way
+//! dependency set, keeps required linework in local scratch during the forward
+//! way phase, then assembles selected `type=boundary|multipolygon` rows in fixed
+//! chunks with the pure-Rust `i_overlay` backend. That backend is deterministic
+//! and agrees with Sedona to within the published E7 precision, but is not
+//! byte-identical to JTS.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -62,8 +58,9 @@ use crate::relation_way_store::{
 const BYTES_IN_MB: usize = 1024 * 1024;
 const INITIAL_RELATION_TAIL_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
 const BYTES_IN_GIB: u64 = 1024 * 1024 * 1024;
-/// Caps WKB retained between parallel topology and the sequential writer.
-const RELATION_TOPOLOGY_CHUNK_RELATIONS: usize = 256;
+/// Caps owned roots and WKB retained between parallel relation topology and
+/// the sequential writer. The no-topology path writes raw rows directly.
+const RELATION_TOPOLOGY_CHUNK_ROWS: usize = 256;
 /// More lanes did not improve the measured node encode because the heaviest
 /// field dominates. Keep the encoder working set bounded even on large hosts.
 const NODE_COLUMN_ENCODE_THREADS: usize = 4;
@@ -88,8 +85,8 @@ pub struct GeometryArgs {
     #[arg(long, default_value_t = 3)]
     pub compression: u8,
 
-    /// Shared width for the Tokio runtime, its blocking pool, way resolution,
-    /// and relation topology. PBF blocks and emitted rows remain ordered.
+    /// Shared width for the Tokio runtime and blocking pool plus the bounded
+    /// geometry worker pool. PBF blocks and emitted rows remain ordered.
     #[arg(long)]
     pub worker_threads: Option<usize>,
 
@@ -155,9 +152,9 @@ pub struct GeometryArgs {
     /// ring orientation; it is not byte-identical to JTS, and integer overlay
     /// never will be. See bench/geometry/README.md for the measurement.
     ///
-    /// Still region-scale: selected roots are retained in memory after the tail
-    /// prescan and non-geometry relation rows are not emitted. A bounded
-    /// same-stream relation phase is required before this is planet-complete.
+    /// All relation rows are emitted either way. Without this flag their
+    /// geometry is null; with it, selected topology roots are rebuilt from the
+    /// same forward stream in fixed-size chunks.
     #[arg(long)]
     pub relation_topology: bool,
 
@@ -337,6 +334,7 @@ pub struct GeometryRunStats {
     pub input_way_refs: u64,
     pub way_refs: u64,
     pub missing_way_refs: u64,
+    pub relations: u64,
     pub selected_relations: u64,
     pub relation_member_occurrences: u64,
     pub relation_member_way_ids: u64,
@@ -346,6 +344,7 @@ pub struct GeometryRunStats {
     pub relation_prescan_start_offset: u64,
     pub relation_prescan_bytes: u64,
     pub emitted_relations: u64,
+    pub relation_topology_rows: u64,
     pub null_relations: u64,
     pub relation_polygons: u64,
     pub relation_multipolygons: u64,
@@ -364,8 +363,8 @@ pub struct GeometryRunStats {
     pub relation_topology_output_rings: u64,
     pub relation_topology_output_vertices: u64,
     pub relation_topology_wkb_bytes: u64,
-    pub relation_topology_worker_threads: u64,
-    pub relation_topology_chunk_relations: u64,
+    pub geometry_worker_threads: u64,
+    pub relation_topology_chunk_rows: u64,
     pub relation_topology_slowest_relation_id: Option<i64>,
     pub relation_topology_slowest_relation_micros: u64,
     pub relation_topology_relations_ge_100ms: u64,
@@ -386,7 +385,6 @@ pub struct GeometryRunStats {
     pub node_index_peak_logical_file_bytes: u64,
     pub node_index_growths: u32,
     pub node_index_path: Option<std::path::PathBuf>,
-    pub stopped_at_relations: bool,
     pub node_phase_micros: u64,
     pub way_phase_micros: u64,
     pub relation_phase_micros: u64,
@@ -435,6 +433,7 @@ impl Drop for RelationStoreCleanup {
 enum Phase {
     Nodes,
     Ways,
+    Relations,
 }
 
 struct RelationPrescan {
@@ -469,7 +468,7 @@ struct GeometryBlockState<'a> {
     prepared_ways: &'a mut Vec<PreparedWay>,
     /// Pool the way fan-out runs on. Sized by `--worker-threads` so a
     /// CPU-limited container is not oversubscribed by rayon's global pool.
-    way_pool: &'a rayon::ThreadPool,
+    geometry_pool: &'a rayon::ThreadPool,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<InlineGeometryWriter>,
     way_writer: &'a mut InlineGeometryWriter,
@@ -580,10 +579,10 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     };
     let mut node_writer = Some(InlineGeometryWriter::new(inline_options(OSMType::Node))?);
     let mut way_writer = InlineGeometryWriter::new(inline_options(OSMType::Way))?;
-    let mut relation_writer = args
-        .relation_topology
-        .then(|| InlineGeometryWriter::new(inline_options(OSMType::Relation)))
-        .transpose()?;
+    // Raw relation rows are part of the complete inline contract even when
+    // topology is disabled. In that mode their geometry is null; enabling
+    // topology fills selected boundary/multipolygon roots in the same stream.
+    let mut relation_writer = InlineGeometryWriter::new(inline_options(OSMType::Relation))?;
 
     let mut saw_header = false;
     let mut phase = Phase::Nodes;
@@ -592,19 +591,28 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     let mut resolve_refs: Vec<i64> = Vec::new();
     let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
     let mut prepared_ways: Vec<PreparedWay> = Vec::new();
-    // rayon's global pool ignores `--worker-threads`, so build an explicitly
-    // sized one for the way phase, matching what the relation topology path
-    // already does. Output is byte-identical at any width; this only bounds how
-    // much of the machine the run takes.
-    let way_pool = rayon::ThreadPoolBuilder::new()
+    let mut pending_relations = Vec::with_capacity(RELATION_TOPOLOGY_CHUNK_ROWS);
+    let mut last_relation_id = None;
+    let mut relation_started = None;
+    // Keep one explicitly sized synchronous fork/join pool for both borrowed
+    // way-block data and relation topology. Tokio's blocking pool requires
+    // 'static owned jobs; moving these fan-outs there would require copying or
+    // restructuring each decoded block and its lookup views. The two geometry
+    // phases are sequential, so one pool replaces the former way/relation
+    // pools. Output is byte-identical at any width.
+    let geometry_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.get_worker_threads())
-        .thread_name(|index| format!("way-resolve-{index}"))
+        .thread_name(|index| format!("geometry-{index}"))
         .build()
         .map_err(|error| {
             OsmPbfParquetError::InvalidArgument(format!(
-                "could not create way resolve pool: {error}"
+                "could not create geometry worker pool: {error}"
             ))
         })?;
+    stats.geometry_worker_threads = geometry_pool.current_num_threads() as u64;
+    if args.relation_topology {
+        stats.relation_topology_chunk_rows = RELATION_TOPOLOGY_CHUNK_ROWS as u64;
+    }
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -627,32 +635,83 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
                         "OSM data appeared before its header".to_string(),
                     ));
                 }
-                let reached_relations = process_geometry_block(
-                    &block,
-                    GeometryBlockState {
-                        phase: &mut phase,
-                        resolve_refs: &mut resolve_refs,
-                        resolved: &mut resolved,
-                        prepared_ways: &mut prepared_ways,
-                        way_pool: &way_pool,
-                        node_store: node_store.as_mut(),
-                        node_writer: &mut node_writer,
-                        way_writer: &mut way_writer,
-                        relation_way_store: relation_way_store.as_mut(),
-                        relation_dependencies: relation_prescan
-                            .as_ref()
-                            .map(|prescan| &prescan.result.dependencies),
-                        relation_dependency_cursor: &mut relation_dependency_cursor,
-                        last_way_id: &mut last_way_id,
-                        stats: &mut stats,
-                        started: forward_started,
-                    },
-                )
-                .await?;
-                if reached_relations {
-                    stats.stopped_at_relations = true;
-                    stats.block_process_micros += process_started.elapsed().as_micros() as u64;
-                    break;
+                if phase != Phase::Relations {
+                    let reached_relations = process_geometry_block(
+                        &block,
+                        GeometryBlockState {
+                            phase: &mut phase,
+                            resolve_refs: &mut resolve_refs,
+                            resolved: &mut resolved,
+                            prepared_ways: &mut prepared_ways,
+                            geometry_pool: &geometry_pool,
+                            node_store: node_store.as_mut(),
+                            node_writer: &mut node_writer,
+                            way_writer: &mut way_writer,
+                            relation_way_store: relation_way_store.as_mut(),
+                            relation_dependencies: relation_prescan
+                                .as_ref()
+                                .map(|prescan| &prescan.result.dependencies),
+                            relation_dependency_cursor: &mut relation_dependency_cursor,
+                            last_way_id: &mut last_way_id,
+                            stats: &mut stats,
+                            started: forward_started,
+                        },
+                    )
+                    .await?;
+                    if reached_relations {
+                        // All ways in this transition block were consumed
+                        // before `process_geometry_block` returned. Freeze the
+                        // indexes once, then consume the relation suffix from
+                        // this same owned block rather than discarding it and
+                        // range-reading the tail again.
+                        phase = Phase::Relations;
+                        if let Some(mut writer) = node_writer.take() {
+                            writer.finish().await?;
+                        }
+                        way_writer.finish().await?;
+                        node_store.freeze()?;
+                        if let Some(store) = relation_way_store.as_mut() {
+                            store.freeze()?;
+                            record_relation_way_store_stats(&mut stats, store);
+                        }
+                        record_node_index_stats(&mut stats, node_store.as_ref());
+                        stats.missing_relation_member_ways = stats
+                            .relation_member_way_ids
+                            .saturating_sub(stats.relation_member_ways);
+                        let forward_micros = forward_started.elapsed().as_micros() as u64;
+                        if stats.node_phase_micros == 0 {
+                            stats.node_phase_micros = forward_micros;
+                        } else {
+                            stats.way_phase_micros =
+                                forward_micros.saturating_sub(stats.node_phase_micros);
+                        }
+                        relation_started = Some(Instant::now());
+                        process_relation_block(
+                            &block,
+                            true,
+                            &mut pending_relations,
+                            relation_way_store.as_ref(),
+                            &mut relation_writer,
+                            &mut stats,
+                            &geometry_pool,
+                            args.relation_topology,
+                            &mut last_relation_id,
+                        )
+                        .await?;
+                    }
+                } else {
+                    process_relation_block(
+                        &block,
+                        false,
+                        &mut pending_relations,
+                        relation_way_store.as_ref(),
+                        &mut relation_writer,
+                        &mut stats,
+                        &geometry_pool,
+                        args.relation_topology,
+                        &mut last_relation_id,
+                    )
+                    .await?;
                 }
             }
             OwnedBlobDecode::Unknown(kind) => {
@@ -662,49 +721,51 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
         stats.block_process_micros += process_started.elapsed().as_micros() as u64;
     }
 
-    if let Some(mut writer) = node_writer.take() {
-        writer.finish().await?;
+    if phase != Phase::Relations {
+        if let Some(mut writer) = node_writer.take() {
+            writer.finish().await?;
+        }
+        way_writer.finish().await?;
+        node_store.freeze()?;
+        if let Some(store) = relation_way_store.as_mut() {
+            store.freeze()?;
+            record_relation_way_store_stats(&mut stats, store);
+        }
+        record_node_index_stats(&mut stats, node_store.as_ref());
+        stats.missing_relation_member_ways = stats
+            .relation_member_way_ids
+            .saturating_sub(stats.relation_member_ways);
+        let forward_micros = forward_started.elapsed().as_micros() as u64;
+        if stats.node_phase_micros == 0 {
+            stats.node_phase_micros = forward_micros;
+        } else {
+            stats.way_phase_micros = forward_micros.saturating_sub(stats.node_phase_micros);
+        }
     }
-    way_writer.finish().await?;
 
-    node_store.freeze()?;
-    if let Some(store) = relation_way_store.as_mut() {
-        store.freeze()?;
-        record_relation_way_store_stats(&mut stats, store);
-    }
-
-    record_node_index_stats(&mut stats, node_store.as_ref());
-    stats.missing_relation_member_ways = stats
-        .relation_member_way_ids
-        .saturating_sub(stats.relation_member_ways);
-    let forward_micros = forward_started.elapsed().as_micros() as u64;
-    if stats.node_phase_micros == 0 {
-        stats.node_phase_micros = forward_micros;
-    } else {
-        stats.way_phase_micros = forward_micros.saturating_sub(stats.node_phase_micros);
-    }
-
-    if args.relation_topology {
-        let relation_started = Instant::now();
-        let prescan = relation_prescan
-            .as_ref()
-            .expect("validated relation topology has a relation prescan");
-        let store = relation_way_store
-            .as_ref()
-            .expect("relation topology has a relation-way store");
-        let writer = relation_writer
-            .as_mut()
-            .expect("relation topology has a relation writer");
-        write_relation_geometries(
-            &prescan.result.dependencies.relations,
-            store,
-            writer,
-            &mut stats,
-            args.get_worker_threads(),
-        )
-        .await?;
-        writer.finish().await?;
+    write_relation_chunk(
+        std::mem::take(&mut pending_relations),
+        relation_way_store.as_ref(),
+        &mut relation_writer,
+        &mut stats,
+        &geometry_pool,
+    )
+    .await?;
+    relation_writer.finish().await?;
+    if let Some(relation_started) = relation_started {
         stats.relation_phase_micros = relation_started.elapsed().as_micros() as u64;
+    }
+    if args.relation_topology && stats.relation_topology_rows != stats.selected_relations {
+        return Err(OsmPbfParquetError::InvalidArgument(format!(
+            "relation stream rebuilt {} topology roots but the dependency prescan selected {}",
+            stats.relation_topology_rows, stats.selected_relations
+        )));
+    }
+    if stats.relations != stats.emitted_relations {
+        return Err(OsmPbfParquetError::InvalidArgument(format!(
+            "relation stream read {} rows but emitted {}",
+            stats.relations, stats.emitted_relations
+        )));
     }
 
     drop(relation_way_store.take());
@@ -770,54 +831,127 @@ fn record_relation_way_store_stats(stats: &mut GeometryRunStats, store: &Relatio
     stats.relation_store_path = Some(store.directory().to_path_buf());
 }
 
-async fn write_relation_geometries(
-    relations: &[SelectedRelation],
-    store: &RelationWayStore,
+enum PendingRelationRow {
+    Raw(OwnedInlineRow),
+    Selected(SelectedRelation),
+}
+
+/// Consume one decoded block after the forward pass reaches its relation
+/// suffix. The transition block may contain leading nodes or ways already
+/// handled by `process_geometry_block`; every later block must contain only
+/// relations under the advertised type-sort contract.
+#[allow(clippy::too_many_arguments)]
+async fn process_relation_block(
+    block: &PrimitiveBlock,
+    allow_leading_non_relations: bool,
+    pending: &mut Vec<PendingRelationRow>,
+    store: Option<&RelationWayStore>,
     writer: &mut InlineGeometryWriter,
     stats: &mut GeometryRunStats,
-    worker_threads: usize,
+    pool: &rayon::ThreadPool,
+    topology: bool,
+    last_relation_id: &mut Option<i64>,
 ) -> OsmPbfParquetResult<()> {
-    let frozen_store = store.frozen_view()?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_threads)
-        .thread_name(|index| format!("relation-topology-{index}"))
-        .build()
-        .map_err(|error| {
-            OsmPbfParquetError::InvalidArgument(format!(
-                "could not create relation topology worker pool: {error}"
-            ))
-        })?;
-    stats.relation_topology_worker_threads = pool.current_num_threads() as u64;
-    stats.relation_topology_chunk_relations = RELATION_TOPOLOGY_CHUNK_RELATIONS as u64;
-
-    for (chunk_index, chunk) in relations
-        .chunks(RELATION_TOPOLOGY_CHUNK_RELATIONS)
-        .enumerate()
-    {
-        // `par_iter` is indexed, so collecting preserves prescan order even
-        // though individual relations complete out of order. Only this one
-        // bounded chunk of owned WKB waits for the sequential writer.
-        let built = pool.install(|| {
-            chunk
-                .par_iter()
-                .map(|relation| build_relation_geometry(relation, frozen_store, &pool))
-                .collect::<OsmPbfParquetResult<Vec<_>>>()
-        })?;
-
-        for (index_in_chunk, built) in built.into_iter().enumerate() {
-            let relation_index = chunk_index * RELATION_TOPOLOGY_CHUNK_RELATIONS + index_in_chunk;
-            record_built_relation_stats(stats, &built);
-            let relation = &relations[relation_index];
-            writer.add_owned(OwnedInlineRow::from_selected_relation(
-                relation,
-                built.geometry,
-            )?)?;
-            if relation_index % 4096 == 4095 {
-                writer.cycle().await?;
+    let mut entered_relations = !allow_leading_non_relations;
+    for element in block.elements() {
+        match element {
+            Element::Node(_) | Element::DenseNode(_) => {
+                if entered_relations {
+                    return Err(OsmPbfParquetError::InvalidArgument(
+                        "PBF violates Sort.Type_then_ID: found node after entering the relation phase"
+                            .to_string(),
+                    ));
+                }
+            }
+            Element::Way(_) => {
+                if entered_relations {
+                    return Err(OsmPbfParquetError::InvalidArgument(
+                        "PBF violates Sort.Type_then_ID: found way after entering the relation phase"
+                            .to_string(),
+                    ));
+                }
+            }
+            Element::Relation(relation) => {
+                entered_relations = true;
+                if last_relation_id.is_some_and(|previous| relation.id() <= previous) {
+                    return Err(OsmPbfParquetError::InvalidArgument(format!(
+                        "relation {} did not follow the strictly increasing ID order promised by Sort.Type_then_ID",
+                        relation.id()
+                    )));
+                }
+                *last_relation_id = Some(relation.id());
+                stats.relations += 1;
+                if !topology {
+                    writer.add_relation(&relation, None)?;
+                    stats.emitted_relations += 1;
+                    stats.null_relations += 1;
+                } else if is_boundary_or_multipolygon(&relation) {
+                    pending.push(PendingRelationRow::Selected(
+                        SelectedRelation::from_relation(&relation)?,
+                    ));
+                } else {
+                    pending.push(PendingRelationRow::Raw(OwnedInlineRow::from_relation(
+                        &relation, None,
+                    )?));
+                }
+                if pending.len() == RELATION_TOPOLOGY_CHUNK_ROWS {
+                    write_relation_chunk(std::mem::take(pending), store, writer, stats, pool)
+                        .await?;
+                }
             }
         }
     }
+    if !topology {
+        writer.cycle().await?;
+    }
+    Ok(())
+}
 
+/// Build selected geometry in parallel while keeping all raw relation rows in
+/// source order. At most one fixed-size chunk of owned roots and WKB is live.
+async fn write_relation_chunk(
+    rows: Vec<PendingRelationRow>,
+    store: Option<&RelationWayStore>,
+    writer: &mut InlineGeometryWriter,
+    stats: &mut GeometryRunStats,
+    pool: &rayon::ThreadPool,
+) -> OsmPbfParquetResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let frozen_store = store
+        .expect("relation topology has a relation-way store")
+        .frozen_view()?;
+    // `par_iter` is indexed, so collect preserves input order. Raw rows do no
+    // pool work but keep their positions beside selected roots.
+    let built = pool.install(|| {
+        rows.par_iter()
+            .map(|row| match row {
+                PendingRelationRow::Selected(relation) => {
+                    build_relation_geometry(relation, frozen_store, pool).map(Some)
+                }
+                PendingRelationRow::Raw(_) => Ok(None),
+            })
+            .collect::<OsmPbfParquetResult<Vec<_>>>()
+    })?;
+
+    for (row, built) in rows.into_iter().zip(built) {
+        let owned = match (row, built) {
+            (PendingRelationRow::Selected(relation), Some(built)) => {
+                record_built_relation_stats(stats, &built);
+                stats.null_relations += u64::from(built.geometry.is_none());
+                OwnedInlineRow::from_selected_relation(&relation, built.geometry)?
+            }
+            (PendingRelationRow::Raw(row), None) => {
+                stats.null_relations += 1;
+                row
+            }
+            _ => unreachable!("topology output stays aligned with relation rows"),
+        };
+        writer.add_owned(owned)?;
+        stats.emitted_relations += 1;
+    }
+    writer.cycle().await?;
     Ok(())
 }
 
@@ -934,8 +1068,7 @@ fn record_built_relation_stats(stats: &mut GeometryRunStats, built: &BuiltRelati
         Some(RelationPolygonGeometryType::MultiPolygon) => stats.relation_multipolygons += 1,
         None => {}
     }
-    stats.emitted_relations += 1;
-    stats.null_relations += u64::from(built.geometry.is_none());
+    stats.relation_topology_rows += 1;
     stats.relation_topology_relations_ge_100ms +=
         u64::from(built.elapsed_micros >= SLOW_RELATION_MICROS);
     if stats.relation_topology_slowest_relation_id.is_none()
@@ -997,7 +1130,11 @@ async fn scan_relation_range(
     input: &GeometryInput,
     start_offset: u64,
 ) -> OsmPbfParquetResult<RelationPrescanResult> {
-    let mut prescan = RelationTailPrescan::new(is_boundary_or_multipolygon);
+    // The forward stream reconstructs selected roots one bounded chunk at a
+    // time. The prescan retains only the global member-way dependency set, so
+    // millions of relation tags and member lists never sit in anonymous RAM
+    // throughout the node and way phases.
+    let mut prescan = RelationTailPrescan::dependencies_only(is_boundary_or_multipolygon);
 
     if start_offset != 0 {
         let reader = input.reader().await?;
@@ -1119,7 +1256,7 @@ async fn process_geometry_block(
         resolve_refs,
         resolved,
         prepared_ways,
-        way_pool,
+        geometry_pool,
         node_store,
         node_writer,
         way_writer,
@@ -1172,7 +1309,7 @@ async fn process_geometry_block(
         resolved.clear();
         resolved.resize(resolve_refs.len(), None);
         let store: &dyn NodeLocationStore = &*node_store;
-        let pool = way_pool;
+        let pool = geometry_pool;
         // Both fan-outs share one `install` so the block makes a single
         // transition onto the pool rather than two.
         pool.install(|| {
@@ -1352,8 +1489,8 @@ async fn process_geometry_block(
             }
             Element::Relation(_) => {
                 // The sorted-input precondition makes every remaining element
-                // a relation. The optional region-scale topology phase owns
-                // those rows from the retained tail prescan.
+                // a relation. Return at the transition so the same owned block
+                // can be replayed into the bounded relation writer.
                 return Ok(true);
             }
         }

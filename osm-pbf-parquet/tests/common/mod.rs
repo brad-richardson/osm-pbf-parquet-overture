@@ -58,8 +58,8 @@ pub fn write_dense_node_pbf(label: &str, node_count: u64) -> PathBuf {
     path
 }
 
-/// Writes a tiny type-sorted dependency chain for the geometry-sidecar binary:
-/// four nodes, one open way, one closed forest way, and a relation barrier.
+/// Writes a tiny type-sorted dependency chain for the inline geometry binary:
+/// four nodes, one open way, one closed forest way, and one relation.
 pub fn write_geometry_pbf(label: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
     let file = File::create(&path).expect("failed to create fixture");
@@ -110,9 +110,11 @@ pub fn write_large_geometry_pbf(label: &str, blocks: u64, nodes_per_block: u64) 
     path
 }
 
-/// Writes two selected Base multipolygon relations over explicit square
-/// coordinates. Relation 100 closes from four direct ways; relation 101 has
-/// only one open member and must therefore be emitted with null geometry.
+/// Writes two selected Base multipolygon relations and one ordinary raw
+/// relation over explicit square coordinates. Relation 100 closes from four
+/// direct ways; relation 101 has only one open member and must therefore be
+/// emitted with null geometry; relation 102 is not a topology root and proves
+/// that the relation stream still preserves non-geometry rows.
 pub fn write_relation_topology_pbf(label: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
     let file = File::create(&path).expect("failed to create fixture");
@@ -229,16 +231,15 @@ fn geometry_way_block() -> Vec<u8> {
 /// Writes a relation-topology fixture large enough for the determinism test to
 /// mean something.
 ///
-/// The two-relation fixture it complements cannot fail: with
-/// `RELATION_TOPOLOGY_CHUNK_RELATIONS = 256` there is exactly one chunk, so
-/// chunk ordering is unobservable, and the `relation_index % 4096` writer cycle
-/// never fires. It passes against an implementation that reverses chunk order
-/// or drops every chunk after the first.
+/// The small relation fixture it complements cannot fail: with
+/// `RELATION_TOPOLOGY_CHUNK_ROWS = 256` there is exactly one chunk, so
+/// chunk ordering is unobservable. It passes against an implementation that
+/// reverses chunk order or drops every chunk after the first.
 ///
 /// This builds `relations` independent squares -- four nodes and four edge ways
-/// each -- with one multipolygon relation per square, so ring assembly does real
-/// work per relation and the run crosses many chunk boundaries and several
-/// writer cycles.
+/// each -- with one multipolygon and one ordinary relation per square, so ring
+/// assembly does real work while selected and raw rows stay interleaved across
+/// many chunk and output-file boundaries.
 pub fn write_large_relation_topology_pbf(label: &str, relations: i64) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{label}.osm.pbf"));
     let file = File::create(&path).expect("failed to create fixture");
@@ -328,13 +329,13 @@ fn square_way_block(first: i64, end: i64) -> Vec<u8> {
         .expect("failed to encode square way block")
 }
 
-/// One `type=multipolygon` relation per square, over that square's four edges.
+/// One `type=multipolygon` relation and one ordinary relation per square.
 fn square_relation_block(first: i64, end: i64) -> Vec<u8> {
     let mut group = osmformat::PrimitiveGroup::new();
     for square in first..end {
         let way_base = square * 4 + 10;
         let mut relation = osmformat::Relation::new();
-        relation.set_id(1_000 + square);
+        relation.set_id(1_000 + square * 2);
         relation.keys.extend([1, 3]);
         relation.vals.extend([2, 4]);
         relation.memids.extend([way_base, 1, 1, 1]);
@@ -346,10 +347,24 @@ fn square_relation_block(first: i64, end: i64) -> Vec<u8> {
         ]);
         relation.roles_sid.extend([5, 5, 5, 5]);
         group.relations.push(relation);
+
+        let mut raw = osmformat::Relation::new();
+        raw.set_id(1_001 + square * 2);
+        raw.keys.push(1);
+        raw.vals.push(6);
+        group.relations.push(raw);
     }
 
     let mut stringtable = osmformat::StringTable::new();
-    for value in ["", "type", "multipolygon", "natural", "water", "outer"] {
+    for value in [
+        "",
+        "type",
+        "multipolygon",
+        "natural",
+        "water",
+        "outer",
+        "route",
+    ] {
         stringtable.s.push(value.as_bytes().to_vec().into());
     }
     let mut block = osmformat::PrimitiveBlock::new();
@@ -432,10 +447,27 @@ fn relation_topology_relation_block() -> Vec<u8> {
     dangling.types.push(EnumOrUnknown::new(MemberType::WAY));
     dangling.roles_sid.push(5);
 
+    let mut raw = osmformat::Relation::new();
+    raw.set_id(102);
+    raw.keys.push(1);
+    raw.vals.push(6);
+    raw.memids.push(1);
+    raw.types.push(EnumOrUnknown::new(MemberType::NODE));
+    raw.roles_sid.push(7);
+
     let mut group = osmformat::PrimitiveGroup::new();
-    group.relations.extend([valid, dangling]);
+    group.relations.extend([valid, dangling, raw]);
     let mut stringtable = osmformat::StringTable::new();
-    for value in ["", "type", "multipolygon", "natural", "water", "outer"] {
+    for value in [
+        "",
+        "type",
+        "multipolygon",
+        "natural",
+        "water",
+        "outer",
+        "route",
+        "label",
+    ] {
         stringtable.s.push(value.as_bytes().to_vec().into());
     }
     let mut block = osmformat::PrimitiveBlock::new();

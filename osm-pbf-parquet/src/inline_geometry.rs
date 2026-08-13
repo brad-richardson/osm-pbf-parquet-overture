@@ -260,9 +260,11 @@ impl OwnedInlineRow {
         )
     }
 
-    /// Build from the retained relation-assembly projection while preserving
+    /// Build from one bounded relation-assembly projection while preserving
     /// its complete original raw member list. Topology uses the separate
-    /// filtered/deduplicated `way_members` projection.
+    /// filtered/deduplicated `way_members` projection. Missing users follow
+    /// the ordinary raw writer's representation (`Some("")`) so selected and
+    /// unselected rows have one schema-level value contract.
     pub fn from_selected_relation(
         relation: &SelectedRelation,
         geometry: Option<Vec<u8>>,
@@ -291,7 +293,7 @@ impl OwnedInlineRow {
                 changeset: relation.info.changeset,
                 timestamp_ms: relation.info.timestamp_millis,
                 uid: relation.info.uid,
-                user: relation.info.user.clone(),
+                user: Some(relation.info.user.clone().unwrap_or_default()),
                 version: relation.info.version,
                 visible: Some(relation.info.visible),
             },

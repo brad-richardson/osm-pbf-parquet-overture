@@ -13,9 +13,9 @@ fn main() -> OsmPbfParquetResult<()> {
     let telemetry_args = args.clone();
     let worker_threads = args.get_worker_threads();
 
-    // `spawn_blocking` is shared by ordered PBF decode and Parquet column
-    // encode. Tokio otherwise permits hundreds of blocking threads, which
-    // would make `--worker-threads` a misleading resource limit.
+    // `spawn_blocking` is shared by ordered PBF decode and owned Parquet column
+    // encode. Bound it explicitly; borrowed way and topology fork/join work
+    // uses the separately reported geometry pool at the same configured width.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .max_blocking_threads(worker_threads)
@@ -64,49 +64,49 @@ fn main() -> OsmPbfParquetResult<()> {
             stats.way_refs,
             stats.missing_way_refs,
         ));
-        if telemetry_args.relation_topology {
-            let slowest_relation_id = stats
-                .relation_topology_slowest_relation_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "null".to_string());
-            phases.push(format!(
-                "    {{\"name\": \"relation_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"relation_rows\": {}, \"topology_workers\": {}, \"topology_chunk_relations\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
-                stats.relation_phase_micros as f64 / 1_000_000.0,
-                stats.emitted_relations,
-                stats.relation_topology_worker_threads,
-                stats.relation_topology_chunk_relations,
-                slowest_relation_id,
-                stats.relation_topology_slowest_relation_micros,
-                stats.relation_topology_relations_ge_100ms,
-                stats.null_relations,
-                stats.relation_null_unclosed_linework,
-                stats.relation_null_no_closed_rings,
-                stats.relation_polygons,
-                stats.relation_multipolygons,
-                stats.relation_input_lines,
-                stats.relation_missing_way_geometries,
-                stats.relation_line_joins,
-                stats.relation_reversed_line_joins,
-                stats.relation_rings,
-                stats.relation_topology_ring_repairs,
-                stats.relation_topology_first_level_groups,
-                stats.relation_topology_first_level_xors,
-                stats.relation_topology_second_level_xors,
-                stats.relation_topology_output_polygons,
-                stats.relation_topology_output_rings,
-                stats.relation_topology_output_vertices,
-                stats.relation_topology_wkb_bytes,
-                stats.relation_store_required_ways,
-                stats.relation_store_present_ways,
-                stats.relation_store_null_ways,
-                stats.relation_store_missing_ways,
-                stats.relation_store_coordinates,
-                stats.relation_store_index_file_bytes,
-                stats.relation_store_coordinate_file_bytes,
-                stats.relation_store_logical_file_bytes,
-                stats.relation_store_peak_logical_file_bytes,
-            ));
-        }
+        let slowest_relation_id = stats
+            .relation_topology_slowest_relation_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        phases.push(format!(
+            "    {{\"name\": \"relation_stream_and_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"input_relations\": {}, \"relation_rows\": {}, \"topology_rows\": {}, \"geometry_workers\": {}, \"topology_chunk_rows\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
+            stats.relation_phase_micros as f64 / 1_000_000.0,
+            stats.relations,
+            stats.emitted_relations,
+            stats.relation_topology_rows,
+            stats.geometry_worker_threads,
+            stats.relation_topology_chunk_rows,
+            slowest_relation_id,
+            stats.relation_topology_slowest_relation_micros,
+            stats.relation_topology_relations_ge_100ms,
+            stats.null_relations,
+            stats.relation_null_unclosed_linework,
+            stats.relation_null_no_closed_rings,
+            stats.relation_polygons,
+            stats.relation_multipolygons,
+            stats.relation_input_lines,
+            stats.relation_missing_way_geometries,
+            stats.relation_line_joins,
+            stats.relation_reversed_line_joins,
+            stats.relation_rings,
+            stats.relation_topology_ring_repairs,
+            stats.relation_topology_first_level_groups,
+            stats.relation_topology_first_level_xors,
+            stats.relation_topology_second_level_xors,
+            stats.relation_topology_output_polygons,
+            stats.relation_topology_output_rings,
+            stats.relation_topology_output_vertices,
+            stats.relation_topology_wkb_bytes,
+            stats.relation_store_required_ways,
+            stats.relation_store_present_ways,
+            stats.relation_store_null_ways,
+            stats.relation_store_missing_ways,
+            stats.relation_store_coordinates,
+            stats.relation_store_index_file_bytes,
+            stats.relation_store_coordinate_file_bytes,
+            stats.relation_store_logical_file_bytes,
+            stats.relation_store_peak_logical_file_bytes,
+        ));
 
         let node_backend = match telemetry_args.node_backend {
             NodeBackend::Sparse => "sparse",
@@ -133,11 +133,12 @@ fn main() -> OsmPbfParquetResult<()> {
                 "  \"tool\": \"rust-geometry\",\n",
                 "  \"profile\": \"complete\",\n",
                 "  \"output_layout\": \"inline-id\",\n",
-                "  \"geometry_rules\": \"all-node-way;boundary-multipolygon-depth0\",\n",
+                "  \"geometry_rules\": \"all-node-way-geometry;all-relation-rows;boundary-multipolygon-depth0-when-enabled\",\n",
                 "  \"relation_topology\": {},\n",
                 "  \"relation_topology_backend\": {},\n",
                 "  \"worker_threads\": {},\n",
                 "  \"tokio_blocking_threads\": {},\n",
+                "  \"geometry_worker_threads\": {},\n",
                 "  \"node_column_encode_threads\": {},\n",
                 "  \"node_backend\": \"{}\",\n",
                 "  \"node_memory_mb\": {},\n",
@@ -157,6 +158,7 @@ fn main() -> OsmPbfParquetResult<()> {
             relation_topology_backend,
             worker_threads,
             worker_threads,
+            stats.geometry_worker_threads,
             telemetry_args.node_column_encode_threads(),
             node_backend,
             telemetry_args.node_memory_mb,

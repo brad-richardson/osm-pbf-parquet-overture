@@ -4,9 +4,9 @@ mod common;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use arrow_array::{Array, BinaryArray, Int64Array, ListArray};
+use arrow_array::{Array, BinaryArray, Int64Array, ListArray, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn output_dir(label: &str) -> PathBuf {
@@ -44,10 +44,8 @@ fn run_relation_topology(
     if telemetry.exists() {
         std::fs::remove_file(telemetry).expect("failed to clear topology telemetry");
     }
-    let stats_path = telemetry.with_extension("stats.txt");
-    let stats_file = std::fs::File::create(&stats_path).expect("failed to create stats capture");
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
-        .stdout(stats_file)
+        .stdout(Stdio::null())
         .arg("--input")
         .arg(input)
         .arg("--output")
@@ -59,6 +57,16 @@ fn run_relation_topology(
         .arg("1")
         .arg("--worker-threads")
         .arg(worker_threads.to_string())
+        // Exercise relation row-group and file boundaries in the large mixed
+        // fixture instead of comparing one oversized in-memory batch.
+        .arg("--record-batch-target-mb")
+        .arg("1")
+        .arg("--file-target-mb")
+        .arg("1")
+        .arg("--max-row-group-count")
+        .arg("5000")
+        .arg("--compression")
+        .arg("0")
         // Sized for the 40,000-node fixture. The previous 1 MB was sized for a
         // four-node fixture and is not itself under test here.
         .arg("--node-memory-mb")
@@ -136,7 +144,7 @@ fn wkb_type(wkb: &[u8]) -> u32 {
 }
 
 #[test]
-fn sorted_nodes_and_ways_stream_inline_and_relations_stop_the_reader() {
+fn sorted_nodes_ways_and_relations_stream_inline() {
     let input = common::write_geometry_pbf("geometry-pipeline-input");
     let output = output_dir("geometry-pipeline-output");
     assert!(run(&input, &output).success());
@@ -161,7 +169,15 @@ fn sorted_nodes_and_ways_stream_inline_and_relations_stop_the_reader() {
             .collect::<Vec<_>>(),
         [2, 3]
     );
-    assert!(!output.join("type=relation").exists());
+    let relation_rows = rows(&output, "relation");
+    assert_eq!(
+        relation_rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [20]
+    );
+    assert!(
+        relation_rows[0].1.is_none(),
+        "relations without topology must retain their row with null geometry"
+    );
 
     // A rerun must not leave stale higher-numbered files from old output.
     assert!(!run(&input, &output).success());
@@ -186,6 +202,7 @@ fn inline_output_preserves_raw_rows_and_geometry() {
             .collect::<Vec<_>>(),
         [10, 11]
     );
+    assert_eq!(rows(&inline, "relation"), [(20, None)]);
 
     let path = std::fs::read_dir(inline.join("type=way"))
         .expect("missing inline way partition")
@@ -244,7 +261,7 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     let relation_rows = rows(&output, "relation");
     assert_eq!(
         relation_rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-        [100, 101]
+        [100, 101, 102]
     );
     assert_eq!(
         wkb_type(
@@ -258,6 +275,10 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     assert!(
         relation_rows[1].1.is_none(),
         "dangling relation must retain its row with null geometry"
+    );
+    assert!(
+        relation_rows[2].1.is_none(),
+        "ordinary relation must retain its row with null geometry"
     );
 
     assert!(
@@ -274,9 +295,11 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     let telemetry = std::fs::read_to_string(telemetry).expect("missing topology telemetry");
     assert!(telemetry.contains("i_overlay=8.0.0"));
     assert!(telemetry.contains("not-jts-exact"));
-    assert!(telemetry.contains("\"relation_rows\": 2"));
-    assert!(telemetry.contains("\"null_relations\": 1"));
-    assert!(telemetry.contains("\"topology_workers\": 1"));
+    assert!(telemetry.contains("\"relation_rows\": 3"));
+    assert!(telemetry.contains("\"topology_rows\": 2"));
+    assert!(telemetry.contains("\"null_relations\": 2"));
+    assert!(telemetry.contains("\"geometry_workers\": 1"));
+    assert!(telemetry.contains("\"topology_chunk_rows\": 256"));
 
     let parallel_output = output_dir("geometry-relation-topology-parallel-output");
     let parallel_scratch = output_dir("geometry-relation-topology-parallel-scratch");
@@ -299,7 +322,7 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     );
     let parallel_telemetry =
         std::fs::read_to_string(parallel_telemetry).expect("missing parallel topology telemetry");
-    assert!(parallel_telemetry.contains("\"topology_workers\": 4"));
+    assert!(parallel_telemetry.contains("\"geometry_workers\": 4"));
 
     let relation_path = std::fs::read_dir(output.join("type=relation"))
         .expect("missing inline relation partition")
@@ -325,6 +348,22 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
         .expect("relation members must be a list");
     assert_eq!(members.value_length(0), 4);
     assert_eq!(members.value_length(1), 1);
+    assert_eq!(members.value_length(2), 1);
+    let users = batch
+        .column_by_name("user")
+        .expect("missing raw relation user")
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("relation user must be utf8");
+    assert!(
+        (0..3).all(|row| !users.is_null(row)),
+        "missing relation users must be empty strings, not nulls"
+    );
+    assert_eq!(
+        (0..3).map(|row| users.value(row)).collect::<Vec<_>>(),
+        ["", "", ""],
+        "selected and unselected rows must use identical missing-user semantics"
+    );
 }
 
 #[test]
@@ -497,10 +536,10 @@ fn output_bytes_do_not_depend_on_concurrency() {
 
 #[test]
 fn relation_topology_output_bytes_do_not_depend_on_workers() {
-    // 10,000 relations: 39 chunk boundaries at RELATION_TOPOLOGY_CHUNK_RELATIONS
-    // = 256, and two writer cycles at relation_index % 4096. The two-relation
-    // fixture crossed neither, so it passed against an implementation that
-    // reversed chunk order or dropped every chunk after the first.
+    // 20,000 interleaved selected/raw rows: 78 boundaries at
+    // RELATION_TOPOLOGY_CHUNK_ROWS = 256. The small fixture crosses none,
+    // so it passes against an implementation that reverses chunk order or
+    // drops every chunk after the first.
     let input =
         common::write_large_relation_topology_pbf("geometry-determinism-relation-input", 10_000);
     let serial = output_dir("geometry-determinism-relation-serial");
@@ -519,41 +558,42 @@ fn relation_topology_output_bytes_do_not_depend_on_workers() {
     );
     assert_same_bytes(&serial, &parallel, "relation topology");
 
-    // WHAT THIS TEST CAN AND CANNOT CATCH. It compares one run against another,
-    // so both legs execute the same code: a *deterministic* defect corrupts both
-    // identically and the comparison still succeeds. Verified -- replacing
-    // `chunks` with `rchunks`, which reverses relation output order outright,
-    // passes. Only *concurrency-dependent* defects are in scope, and those it
-    // does catch: collecting chunk results in completion order instead of
-    // indexed order fails here.
-    //
-    // Catching deterministic reordering needs a different instrument: a golden
-    // output, or an assertion that relation IDs ascend in the written file.
-    //
-    // Non-vacuity witnesses: without these the test silently degrades the next
-    // time the fixture or the chunk size changes.
+    // Exact IDs catch deterministic reordering or dropped rows; byte equality
+    // catches concurrency-dependent scheduling defects. Keep explicit
+    // non-vacuity witnesses so the test cannot silently shrink below either
+    // boundary it is meant to exercise.
+    assert_eq!(
+        rows(&serial, "relation")
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        (1_000..21_000).collect::<Vec<_>>()
+    );
     let emitted = relations_emitted(&serial_telemetry);
     assert!(
-        emitted > 4_096,
-        "fixture emitted {emitted} relations; it must exceed the 256-relation chunk \
-         size and the 4096-relation writer cycle for this test to mean anything"
+        emitted > 256,
+        "fixture emitted {emitted} relations; it must exceed the 256-row chunk size"
+    );
+    let relation_files = output_bytes(&serial)
+        .iter()
+        .filter(|(name, _)| name.contains("type=relation"))
+        .count();
+    assert!(
+        relation_files > 1,
+        "fixture produced {relation_files} relation file(s); it must rotate for this test"
     );
 }
 
-/// Reads `emitted_relations` out of the captured run statistics.
-///
-/// The BENCH_PHASES_JSON telemetry records configuration, not results, so the
-/// witness has to come from the stats the run prints on stdout.
+/// Reads the emitted relation-row count from structured run telemetry.
 fn relations_emitted(telemetry: &Path) -> u64 {
-    let stats_path = telemetry.with_extension("stats.txt");
-    let text = std::fs::read_to_string(&stats_path).expect("failed to read captured stats");
-    let marker = "emitted_relations: ";
-    let start = text.find(marker).expect("stats lack emitted_relations") + marker.len();
+    let text = std::fs::read_to_string(telemetry).expect("failed to read relation telemetry");
+    let marker = "\"relation_rows\": ";
+    let start = text.find(marker).expect("telemetry lacks relation_rows") + marker.len();
     text[start..]
         .trim_start()
         .split(|c: char| !c.is_ascii_digit())
         .next()
-        .expect("emitted_relations is not a number")
+        .expect("relation_rows is not a number")
         .parse()
-        .expect("emitted_relations is not a number")
+        .expect("relation_rows is not a number")
 }
