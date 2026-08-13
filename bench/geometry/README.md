@@ -1617,7 +1617,7 @@ sample it was 6.3% faster with 14.4% fewer faults and 8.8% lower RSS. This
 closes the node-only writer choice rather than merely selecting it from a noisy
 uncapped run.
 
-## One geometry pool, deliberately separate from Tokio (2026-08-13)
+## One geometry pool, deliberately separate from Tokio (2026-08-13; superseded below)
 
 The remaining executor split was measured before attempting another
 unification. Two release binaries kept Tokio at 12 runtime/blocking threads and
@@ -1714,10 +1714,11 @@ the relation geometry column reproduced exactly 9,015,650 non-null and
 `/mnt/scratch/osm-planet-canary-20260813-6f2cf5e`; the validated output remains
 under `/mnt/12tb-wd/osm-planet-canary-20260813-6f2cf5e-output`.
 
-This closes the node-only writer choice, the parallel-way default, the bounded
-relation stream, and the executor decision. Scheduler unification is not the
-next useful geometry project: the measured Rayon work benefits from parallel
-fork/join, while the Tokio writer queues are already short and bounded.
+This closes the node-only writer choice, the parallel-way default, and the
+bounded relation stream. The executor conclusion made from this run was
+subsequently revisited: Rayon can accept the already-owned decode and Parquet
+jobs as well as borrowed fork/join work, so keeping N-wide CPU capacity in both
+Tokio and Rayon was not required. The shared-executor result is recorded below.
 
 The next production-surface change should make relation topology unconditional
 and remove the raw-only relation branch and `--relation-topology` decision. The
@@ -1733,3 +1734,96 @@ for the 31 cases above. Those measurements can decide between a larger or
 depth-two bounded topology chunk, relation-store lookup work, and overlay
 changes. A direct object-store canary is the remaining deployment validation,
 but it should follow rather than drive the local geometry algorithm.
+
+## One shared geometry CPU executor (2026-08-13)
+
+The split-pool conclusion above answered the wrong question. Borrowed way and
+relation data does require Rayon-style scoped fork/join, but owned PBF blobs and
+Parquet column groups do not require Tokio's blocking pool. A dedicated Rayon
+pool can run both shapes: `install` for borrowed work and `spawn_fifo` plus a
+oneshot result for owned work.
+
+Production now creates one `CpuExecutor` at `--worker-threads=N`. Forward and
+relation-prescan PBF decode, Parquet page assembly/Zstd, way lookup/encoding,
+and relation topology all use those same N Rayon workers. Tokio is a fixed
+two-thread async I/O/control plane with an up-to-eight-thread blocking allowance
+for object-store filesystem and DNS internals; geometry-owned CPU jobs never use
+that blocking pool. This removes the previous N-wide Tokio blocking CPU pool
+without forcing borrowed block projections into `Arc`s or copying them.
+
+`--worker-threads` is therefore the width of every explicitly parallel geometry
+CPU path, not a cap on the process's total OS threads. The ordered coordinator
+still constructs Arrow rows and can consume one CPU while workers encode or
+decode, and Tokio/object-store I/O threads still exist. Treating that coordinator
+as one of N total CPU slots would require moving the whole ordered state machine
+onto the executor or reserving one worker and under-filling fork/join phases;
+neither is justified by current measurements.
+
+Telemetry reports the Tokio widths, CPU width, peak concurrently running owned
+jobs, and aggregate task count/queue/run time for decode and Parquet. A contract
+test runs borrowed fork/join and owned jobs together and verifies that both use
+only the configured `geometry-cpu-*` worker set. Existing determinism tests still
+compare output across worker/decode widths and Parquet lane widths.
+
+The first Maine ABBA isolated scheduler consolidation while leaving the
+relation prescan sequential. Dual pools averaged 13.748 seconds internally;
+the shared pool averaged 13.695 seconds (-0.4%) and 26.73 versus 27.31 user CPU
+seconds (-2.1%). The output trees were byte-identical. Closing the remaining
+contract gap then put relation-prescan decode on the shared executor too. Two
+warm final runs averaged 0.591 seconds for the prescan versus 1.467 seconds in
+the dual-pool pair (-59.7%), and 12.773 seconds total (-7.1%). Total CPU was
+roughly flat (+0.9% user plus system): the gain is decompression parallelism,
+not less work.
+
+The production-shaped Poland scheduler A/B ran consecutively under the same
+6 GiB/no-swap scope, with mmap-rank, 12 workers, decode width eight, and
+relation topology:
+
+| executor | prescan | node | way | relation | total | user CPU | max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dual CPU pools | 18.811s | 61.652s | 88.840s | 44.486s | 213.798s | 430.91s | 4,955,480 KiB |
+| one shared CPU pool | 18.289s | 59.994s | 87.371s | 44.443s | 210.108s | 420.76s | 4,962,684 KiB |
+
+That is -1.7% wall and -2.4% user CPU with effectively unchanged RSS. The
+shared run accumulated only 5.29 seconds of queue wait across 48,195 decode
+jobs (0.110 ms/job) and 0.71 seconds across 5,718 Parquet jobs (0.124 ms/job),
+so sharing did not create a material queue. A later final-binary Poland run put
+the prescan at 9.042 seconds, but its node/way input was cold after a 32 GiB
+bytewise output comparison, so its total is not a valid A/B. It is useful only
+as a transfer check for the prescan direction. Both the scheduler-only and
+final output trees compared byte-for-byte with the dual-pool output, including
+all 340,508,438 nodes, 44,495,932 ways, and 542,661 relations.
+
+### Performance levers left open
+
+The shared-executor work exposed or confirmed these next targets:
+
+1. **Measure the relation phase before changing its chunking.** Planet relations
+   remain the dominant 69:44 phase. Split lookup/coordinate decode, ring
+   assembly, overlay, and WKB time; add the missing overlay-empty counter; and
+   record phase-scoped faults/I/O. That decides whether larger chunks help hide
+   stragglers or merely raise WKB memory.
+2. **Remove a full relation-linework copy and redundant indexing.**
+   `build_relation_geometry` decodes every member way into a
+   `HashMap<i64, Vec<CoordinateE7>>`; `assemble_relation_rings` then copies every
+   line again with `to_vec`, re-sorts member positions, and re-deduplicates IDs
+   that `SelectedRelation::from_relation` already ordered and deduplicated. An
+   owned, prefiltered assembly entry point can remove the second coordinate
+   copy plus one hash map/set and sort while preserving the generic oracle API.
+3. **Stop allocating a coordinate vector per ordinary way.** The parallel way
+   path resolves into a fresh `Vec`, then allocates WKB, for every one of the
+   planet's 1.209 billion ways. A per-worker scratch vector or a two-pass encoder
+   over the resolved slice can eliminate the coordinate allocation for the
+   overwhelming majority of ways; only relation-member ways need retained
+   coordinates. A per-block packed WKB arena could also replace one WKB heap
+   allocation per way.
+4. **Instrument the ordered Arrow-row coordinator.** Raw tag/string/list append
+   and batch finalization remain on the driver by design and can overlap the N
+   workers, so they are the main CPU work not represented by executor task
+   telemetry. Measure append versus `finish`/batch assembly before adding
+   reserve hints, builder reuse, or a more invasive row-construction pipeline.
+5. **Validate direct object-store output.** The fixed Tokio I/O widths and
+   object-store buffering have now been separated from CPU scheduling, but the
+   full production result is still local-disk evidence. An S3 canary should
+   check upload concurrency, backpressure, retries, and whether two runtime
+   threads remain sufficient before making that constant configurable.

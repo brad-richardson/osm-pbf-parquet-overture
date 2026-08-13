@@ -5,6 +5,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub mod cpu_executor;
 pub mod error;
 pub mod geo_wkb;
 pub mod geometry;

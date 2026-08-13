@@ -298,7 +298,10 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     assert!(telemetry.contains("\"relation_rows\": 3"));
     assert!(telemetry.contains("\"topology_rows\": 2"));
     assert!(telemetry.contains("\"null_relations\": 2"));
-    assert!(telemetry.contains("\"geometry_workers\": 1"));
+    assert!(telemetry.contains("\"cpu_workers\": 1"));
+    assert!(telemetry.contains("\"cpu_worker_threads\": 1"));
+    assert!(telemetry.contains("\"tokio_runtime_threads\": 2"));
+    assert!(telemetry.contains("\"tokio_io_blocking_threads\": 8"));
     assert!(telemetry.contains("\"topology_chunk_rows\": 256"));
 
     let parallel_output = output_dir("geometry-relation-topology-parallel-output");
@@ -322,7 +325,8 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     );
     let parallel_telemetry =
         std::fs::read_to_string(parallel_telemetry).expect("missing parallel topology telemetry");
-    assert!(parallel_telemetry.contains("\"geometry_workers\": 4"));
+    assert!(parallel_telemetry.contains("\"cpu_workers\": 4"));
+    assert!(parallel_telemetry.contains("\"cpu_worker_threads\": 4"));
 
     let relation_path = std::fs::read_dir(output.join("type=relation"))
         .expect("missing inline relation partition")

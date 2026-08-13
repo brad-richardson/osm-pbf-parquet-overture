@@ -18,6 +18,8 @@ pub enum OsmPbfParquetError {
     TokioJoin(#[from] tokio::task::JoinError),
     #[error(transparent)]
     SemaphoreAcquire(#[from] tokio::sync::AcquireError),
+    #[error(transparent)]
+    CpuExecutor(#[from] crate::cpu_executor::CpuExecutorError),
 
     // Domain errors
     #[error("unknown blob type: {0}")]

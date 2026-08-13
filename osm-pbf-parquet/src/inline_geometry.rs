@@ -16,6 +16,7 @@ use arrow_array::builder::{BinaryBuilder, Float64Builder};
 use arrow_array::{ArrayRef, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
+use futures::future::join_all;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::buffered::BufWriter;
@@ -38,6 +39,7 @@ use url::Url;
 
 use log::info;
 
+use crate::cpu_executor::{CpuExecutor, CpuTaskClass};
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geo_wkb::{Bounds, GeometrySummary, ParsedGeometry, parse_wkb};
 use crate::osm_arrow::{OSMArrowBuilder, OSMType, cached_osm_schema};
@@ -410,6 +412,7 @@ struct ParallelParquetFile {
     max_row_group_rows: Option<usize>,
     sink: BufWriter,
     column_encode_threads: usize,
+    cpu_executor: CpuExecutor,
 }
 
 impl ParallelParquetFile {
@@ -418,6 +421,7 @@ impl ParallelParquetFile {
         schema: Arc<Schema>,
         properties: WriterProperties,
         column_encode_threads: usize,
+        cpu_executor: CpuExecutor,
     ) -> OsmPbfParquetResult<Self> {
         // The byte-bounded row group split consults the encoder's running size
         // estimate mid-batch, which this type does not reproduce. Nothing sets
@@ -444,6 +448,7 @@ impl ParallelParquetFile {
             max_row_group_rows,
             sink,
             column_encode_threads,
+            cpu_executor,
         })
     }
 
@@ -501,6 +506,7 @@ impl ParallelParquetFile {
                     &self.schema,
                     &batch.slice(offset, rows),
                     self.column_encode_threads,
+                    &self.cpu_executor,
                 )
                 .await?,
             );
@@ -526,15 +532,16 @@ impl ParallelParquetFile {
             return Ok(());
         };
         let chunks = if self.column_encode_threads == 1 {
-            tokio::task::spawn_blocking(move || {
-                writers
-                    .into_iter()
-                    .map(ArrowColumnWriter::close)
-                    .collect::<parquet::errors::Result<Vec<_>>>()
-            })
-            .await??
+            self.cpu_executor
+                .run(CpuTaskClass::Parquet, move || {
+                    writers
+                        .into_iter()
+                        .map(ArrowColumnWriter::close)
+                        .collect::<parquet::errors::Result<Vec<_>>>()
+                })
+                .await??
         } else {
-            close_column_writers(writers, self.column_encode_threads).await?
+            close_column_writers(writers, self.column_encode_threads, &self.cpu_executor).await?
         };
 
         let mut row_group = self.writer.next_row_group()?;
@@ -632,6 +639,7 @@ async fn encode_batch_columns(
     schema: &Schema,
     batch: &RecordBatch,
     threads: usize,
+    cpu_executor: &CpuExecutor,
 ) -> OsmPbfParquetResult<Vec<ArrowColumnWriter>> {
     let mut remaining = writers.into_iter();
     let mut columns = Vec::with_capacity(schema.fields().len());
@@ -655,16 +663,18 @@ async fn encode_batch_columns(
         ));
     }
     if threads == 1 || columns.len() <= 1 {
-        let encoded = tokio::task::spawn_blocking(
-            move || -> parquet::errors::Result<Vec<ArrowColumnWriter>> {
-                let mut encoded = Vec::new();
-                for (field, column, group) in columns {
-                    encoded.extend(encode_field(&field, &column, group)?);
-                }
-                Ok(encoded)
-            },
-        )
-        .await??;
+        let encoded = cpu_executor
+            .run(
+                CpuTaskClass::Parquet,
+                move || -> parquet::errors::Result<Vec<ArrowColumnWriter>> {
+                    let mut encoded = Vec::new();
+                    for (field, column, group) in columns {
+                        encoded.extend(encode_field(&field, &column, group)?);
+                    }
+                    Ok(encoded)
+                },
+            )
+            .await??;
         return Ok(encoded);
     }
 
@@ -679,22 +689,31 @@ async fn encode_batch_columns(
     let tasks = lanes
         .into_iter()
         .map(|lane| {
-            tokio::task::spawn_blocking(move || -> parquet::errors::Result<Vec<_>> {
-                lane.into_iter()
-                    .map(|(ordinal, (field, column, group))| {
-                        encode_field(&field, &column, group).map(|writers| (ordinal, writers))
-                    })
-                    .collect()
-            })
+            let cpu_executor = cpu_executor.clone();
+            async move {
+                cpu_executor
+                    .run(
+                        CpuTaskClass::Parquet,
+                        move || -> parquet::errors::Result<Vec<_>> {
+                            lane.into_iter()
+                                .map(|(ordinal, (field, column, group))| {
+                                    encode_field(&field, &column, group)
+                                        .map(|writers| (ordinal, writers))
+                                })
+                                .collect()
+                        },
+                    )
+                    .await
+            }
         })
         .collect::<Vec<_>>();
     let mut encoded_by_field = Vec::new();
     let mut failure = None;
-    for task in tasks {
-        match task.await? {
+    for task in join_all(tasks).await {
+        match task? {
             Ok(groups) => encoded_by_field.extend(groups),
-            // Await the rest regardless so no task is left running detached,
-            // then report the first failure.
+            // Await the rest regardless so no task is left detached, then
+            // report the first failure.
             Err(error) => failure = failure.or(Some(error)),
         }
     }
@@ -714,6 +733,7 @@ async fn encode_batch_columns(
 async fn close_column_writers(
     writers: Vec<ArrowColumnWriter>,
     threads: usize,
+    cpu_executor: &CpuExecutor,
 ) -> OsmPbfParquetResult<Vec<ArrowColumnChunk>> {
     debug_assert!(threads > 1);
     let lane_count = threads.min(writers.len());
@@ -724,17 +744,27 @@ async fn close_column_writers(
     let tasks = lanes
         .into_iter()
         .map(|lane| {
-            tokio::task::spawn_blocking(move || -> parquet::errors::Result<Vec<_>> {
-                lane.into_iter()
-                    .map(|(ordinal, writer)| writer.close().map(|chunk| (ordinal, chunk)))
-                    .collect()
-            })
+            let cpu_executor = cpu_executor.clone();
+            async move {
+                cpu_executor
+                    .run(
+                        CpuTaskClass::Parquet,
+                        move || -> parquet::errors::Result<Vec<_>> {
+                            lane.into_iter()
+                                .map(|(ordinal, writer)| {
+                                    writer.close().map(|chunk| (ordinal, chunk))
+                                })
+                                .collect()
+                        },
+                    )
+                    .await
+            }
         })
         .collect::<Vec<_>>();
     let mut chunks = Vec::new();
     let mut failure = None;
-    for task in tasks {
-        match task.await? {
+    for task in join_all(tasks).await {
+        match task? {
             Ok(lane) => chunks.extend(lane),
             Err(error) => failure = failure.or(Some(error)),
         }
@@ -754,6 +784,7 @@ struct ActiveFile {
 /// Asynchronous raw-OSM + geometry Parquet sink with synchronous row input.
 pub struct InlineGeometryWriter {
     options: InlineGeometryOptions,
+    cpu_executor: CpuExecutor,
     target: InlineGeometryOutputTarget,
     next_file_number: u64,
     osm: Box<OSMArrowBuilder>,
@@ -776,8 +807,11 @@ pub struct InlineGeometryWriter {
 
 impl InlineGeometryWriter {
     /// Create a local-filesystem or direct-S3 writer.
-    pub fn new(options: InlineGeometryOptions) -> OsmPbfParquetResult<Self> {
-        Self::new_at(options, 0)
+    pub fn new(
+        options: InlineGeometryOptions,
+        cpu_executor: CpuExecutor,
+    ) -> OsmPbfParquetResult<Self> {
+        Self::new_at(options, cpu_executor, 0)
     }
 
     /// Create a writer whose first object uses `next_file_number`.
@@ -786,24 +820,32 @@ impl InlineGeometryWriter {
     /// without overwriting objects already streamed to its final store.
     pub fn new_at(
         options: InlineGeometryOptions,
+        cpu_executor: CpuExecutor,
         next_file_number: u64,
     ) -> OsmPbfParquetResult<Self> {
         options.validate()?;
         let target = InlineGeometryOutputTarget::from_output(&options.output)?;
-        Ok(Self::from_target(options, target, next_file_number))
+        Ok(Self::from_target(
+            options,
+            cpu_executor,
+            target,
+            next_file_number,
+        ))
     }
 
     /// Create a writer over an existing object store.
     pub fn with_object_store(
         options: InlineGeometryOptions,
+        cpu_executor: CpuExecutor,
         store: Arc<dyn ObjectStore>,
         prefix: Path,
     ) -> OsmPbfParquetResult<Self> {
-        Self::with_object_store_at(options, store, prefix, 0)
+        Self::with_object_store_at(options, cpu_executor, store, prefix, 0)
     }
 
     pub fn with_object_store_at(
         options: InlineGeometryOptions,
+        cpu_executor: CpuExecutor,
         store: Arc<dyn ObjectStore>,
         prefix: Path,
         next_file_number: u64,
@@ -811,6 +853,7 @@ impl InlineGeometryWriter {
         options.validate()?;
         Ok(Self::from_target(
             options,
+            cpu_executor,
             InlineGeometryOutputTarget { store, prefix },
             next_file_number,
         ))
@@ -818,12 +861,14 @@ impl InlineGeometryWriter {
 
     fn from_target(
         options: InlineGeometryOptions,
+        cpu_executor: CpuExecutor,
         target: InlineGeometryOutputTarget,
         next_file_number: u64,
     ) -> Self {
         let bboxes = (options.partition != OSMType::Node).then(BboxBuilder::default);
         Self {
             options,
+            cpu_executor,
             target,
             next_file_number,
             osm: Box::new(OSMArrowBuilder::new()),
@@ -1246,6 +1291,7 @@ impl InlineGeometryWriter {
             inline_geometry_schema(&self.options.partition),
             writer_properties(&self.options)?,
             self.options.column_encode_threads,
+            self.cpu_executor.clone(),
         )?;
         self.active_file = Some(ActiveFile {
             file,
@@ -1314,11 +1360,11 @@ impl InlineGeometryWriter {
         active.summary.merge(summary);
 
         // Arrow encoding, page assembly, and zstd are all synchronous CPU work,
-        // and `write_batch` hands each field's share of it to a blocking task.
-        // This spawn is only the orchestrator that awaits them, so it belongs
-        // on the runtime rather than the blocking pool; what it buys is that
-        // none of it sits on the ordered driver future, which is the whole
-        // pipeline's single core.
+        // and `write_batch` hands each field's share to the shared CPU executor.
+        // This spawn is only the async orchestrator that awaits those jobs and
+        // drains encoded bytes, so it belongs on the Tokio I/O runtime. Keeping
+        // it off the ordered driver lets the next batch's rows be constructed
+        // while the current batch is encoded.
         let flush_row_group = self.options.flush_row_group_after_batch;
         self.pending_write = Some(tokio::spawn(async move {
             active.file.write_batch(&batch).await?;
@@ -1504,6 +1550,10 @@ mod tests {
             .unwrap()
     }
 
+    fn cpu_executor() -> CpuExecutor {
+        CpuExecutor::new(4).unwrap()
+    }
+
     fn options(partition: OSMType) -> InlineGeometryOptions {
         let mut options = InlineGeometryOptions::new("ignored", partition, 3);
         options.target_record_batch_bytes = 1;
@@ -1547,6 +1597,7 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let mut builder = InlineGeometryWriter::with_object_store(
             options(OSMType::Way),
+            cpu_executor(),
             store,
             Path::from("unused"),
         )
@@ -1611,6 +1662,7 @@ mod tests {
                     Arc::clone(&schema),
                     writer_properties(&writer_options).unwrap(),
                     width,
+                    cpu_executor(),
                 )
                 .unwrap();
                 for batch in &batches {
@@ -1665,6 +1717,7 @@ mod tests {
             let store = Arc::new(InMemory::new());
             let mut writer = InlineGeometryWriter::with_object_store(
                 options(OSMType::Way),
+                cpu_executor(),
                 store.clone(),
                 Path::from("wide"),
             )
@@ -1737,6 +1790,7 @@ mod tests {
             let prefix = Path::from("wide");
             let mut first = InlineGeometryWriter::with_object_store_at(
                 options(OSMType::Way),
+                cpu_executor(),
                 store.clone(),
                 prefix.clone(),
                 7,
@@ -1755,6 +1809,7 @@ mod tests {
 
             let mut second = InlineGeometryWriter::with_object_store_at(
                 options(OSMType::Way),
+                cpu_executor(),
                 store.clone(),
                 prefix,
                 first.next_file_number(),
@@ -1781,6 +1836,7 @@ mod tests {
             let store = Arc::new(InMemory::new());
             let mut writer = InlineGeometryWriter::with_object_store(
                 options(OSMType::Node),
+                cpu_executor(),
                 store.clone(),
                 Path::from("wide"),
             )
@@ -1826,6 +1882,7 @@ mod tests {
             let store = Arc::new(InMemory::new());
             let mut writer = InlineGeometryWriter::with_object_store(
                 options(OSMType::Node),
+                cpu_executor(),
                 store.clone(),
                 Path::from("wide"),
             )
@@ -1861,6 +1918,7 @@ mod tests {
             lane_options.target_file_bytes = 1;
             let mut writer = InlineGeometryWriter::with_object_store(
                 lane_options,
+                cpu_executor(),
                 store.clone(),
                 Path::from("wide"),
             )
@@ -1929,6 +1987,7 @@ mod tests {
         assert!(
             InlineGeometryWriter::with_object_store(
                 invalid_stem_options,
+                cpu_executor(),
                 store,
                 Path::from("wide")
             )
@@ -1939,7 +1998,13 @@ mod tests {
         options.column_encode_threads = 0;
         let store = Arc::new(InMemory::new());
         assert!(
-            InlineGeometryWriter::with_object_store(options, store, Path::from("wide")).is_err()
+            InlineGeometryWriter::with_object_store(
+                options,
+                cpu_executor(),
+                store,
+                Path::from("wide"),
+            )
+            .is_err()
         );
     }
 
@@ -1949,6 +2014,7 @@ mod tests {
             let store = Arc::new(InMemory::new());
             let mut writer = InlineGeometryWriter::with_object_store(
                 options(OSMType::Node),
+                cpu_executor(),
                 store.clone(),
                 Path::from("wide"),
             )

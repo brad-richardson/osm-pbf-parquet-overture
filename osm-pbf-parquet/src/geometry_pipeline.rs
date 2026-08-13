@@ -23,9 +23,9 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use osmpbf::{AsyncBlobReader, BlobDecode, Element, PrimitiveBlock};
 use rayon::prelude::*;
-use sysinfo::{CpuRefreshKind, RefreshKind, System};
 use url::Url;
 
+use crate::cpu_executor::{CpuExecutor, CpuTaskClass};
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geo_wkb::ParsedGeometry;
 use crate::geometry::{
@@ -85,8 +85,9 @@ pub struct GeometryArgs {
     #[arg(long, default_value_t = 3)]
     pub compression: u8,
 
-    /// Shared width for the Tokio runtime and blocking pool plus the bounded
-    /// geometry worker pool. PBF blocks and emitted rows remain ordered.
+    /// Width of the one shared CPU worker pool used for PBF decode, Parquet
+    /// encode/compression, way construction, and relation topology. Tokio's
+    /// small async/I/O pools are sized independently and do not run those jobs.
     #[arg(long)]
     pub worker_threads: Option<usize>,
 
@@ -305,10 +306,9 @@ impl GeometryArgs {
 
     pub fn get_worker_threads(&self) -> usize {
         self.worker_threads.unwrap_or_else(|| {
-            let system = System::new_with_specifics(
-                RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing()),
-            );
-            system.cpus().len().max(1)
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
         })
     }
 
@@ -363,7 +363,14 @@ pub struct GeometryRunStats {
     pub relation_topology_output_rings: u64,
     pub relation_topology_output_vertices: u64,
     pub relation_topology_wkb_bytes: u64,
-    pub geometry_worker_threads: u64,
+    pub cpu_worker_threads: u64,
+    pub cpu_peak_owned_tasks: u64,
+    pub cpu_decode_tasks: u64,
+    pub cpu_decode_queue_micros: u64,
+    pub cpu_decode_run_micros: u64,
+    pub cpu_parquet_tasks: u64,
+    pub cpu_parquet_queue_micros: u64,
+    pub cpu_parquet_run_micros: u64,
     pub relation_topology_chunk_rows: u64,
     pub relation_topology_slowest_relation_id: Option<i64>,
     pub relation_topology_slowest_relation_micros: u64,
@@ -466,9 +473,9 @@ struct GeometryBlockState<'a> {
     resolved: &'a mut Vec<Option<CoordinateE7>>,
     /// One entry per way in the block, in element order.
     prepared_ways: &'a mut Vec<PreparedWay>,
-    /// Pool the way fan-out runs on. Sized by `--worker-threads` so a
-    /// CPU-limited container is not oversubscribed by rayon's global pool.
-    geometry_pool: &'a rayon::ThreadPool,
+    /// Shared CPU pool the way fan-out runs on. Decode and Parquet jobs use
+    /// these same workers instead of independent N-wide scheduler pools.
+    cpu_pool: &'a rayon::ThreadPool,
     node_store: &'a mut dyn NodeLocationStore,
     node_writer: &'a mut Option<InlineGeometryWriter>,
     way_writer: &'a mut InlineGeometryWriter,
@@ -511,6 +518,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     args.validate()?;
     let started = Instant::now();
     ensure_output_empty(&args.output).await?;
+    let cpu_executor = CpuExecutor::new(args.get_worker_threads())?;
 
     let input = GeometryInput::open(
         &args.input,
@@ -518,7 +526,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     )
     .await?;
     let relation_prescan = if args.relation_topology {
-        Some(prescan_relations(&input).await?)
+        Some(prescan_relations(&input, &cpu_executor, args.decode_concurrency).await?)
     } else {
         None
     };
@@ -526,6 +534,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     if let Some(prescan) = relation_prescan.as_ref() {
         record_relation_prescan_stats(&mut stats, prescan);
     }
+    stats.cpu_worker_threads = cpu_executor.worker_threads() as u64;
     let forward_started = Instant::now();
 
     let reader = input.reader().await?;
@@ -534,10 +543,17 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     // `buffered` keeps results in blob order while allowing `decode_concurrency`
     // decodes to run at once, so element processing still sees the exact input
     // sequence that Sort.Type_then_ID promises.
+    let decode_executor = cpu_executor.clone();
     let stream = blob_stream
-        .map(|blob| async move {
-            let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-            tokio::task::spawn_blocking(move || decode_owned_blob(blob)).await?
+        .map(move |blob| {
+            let cpu_executor = decode_executor.clone();
+            async move {
+                let blob =
+                    blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
+                cpu_executor
+                    .run(CpuTaskClass::Decode, move || decode_owned_blob(blob))
+                    .await?
+            }
         })
         .buffered(args.decode_concurrency);
     futures_util::pin_mut!(stream);
@@ -577,12 +593,17 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
         object_store_buffer_bytes: 10 * BYTES_IN_MB,
         object_store_max_concurrency: 8,
     };
-    let mut node_writer = Some(InlineGeometryWriter::new(inline_options(OSMType::Node))?);
-    let mut way_writer = InlineGeometryWriter::new(inline_options(OSMType::Way))?;
+    let mut node_writer = Some(InlineGeometryWriter::new(
+        inline_options(OSMType::Node),
+        cpu_executor.clone(),
+    )?);
+    let mut way_writer =
+        InlineGeometryWriter::new(inline_options(OSMType::Way), cpu_executor.clone())?;
     // Raw relation rows are part of the complete inline contract even when
     // topology is disabled. In that mode their geometry is null; enabling
     // topology fills selected boundary/multipolygon roots in the same stream.
-    let mut relation_writer = InlineGeometryWriter::new(inline_options(OSMType::Relation))?;
+    let mut relation_writer =
+        InlineGeometryWriter::new(inline_options(OSMType::Relation), cpu_executor.clone())?;
 
     let mut saw_header = false;
     let mut phase = Phase::Nodes;
@@ -594,22 +615,6 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     let mut pending_relations = Vec::with_capacity(RELATION_TOPOLOGY_CHUNK_ROWS);
     let mut last_relation_id = None;
     let mut relation_started = None;
-    // Keep one explicitly sized synchronous fork/join pool for both borrowed
-    // way-block data and relation topology. Tokio's blocking pool requires
-    // 'static owned jobs; moving these fan-outs there would require copying or
-    // restructuring each decoded block and its lookup views. The two geometry
-    // phases are sequential, so one pool replaces the former way/relation
-    // pools. Output is byte-identical at any width.
-    let geometry_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(args.get_worker_threads())
-        .thread_name(|index| format!("geometry-{index}"))
-        .build()
-        .map_err(|error| {
-            OsmPbfParquetError::InvalidArgument(format!(
-                "could not create geometry worker pool: {error}"
-            ))
-        })?;
-    stats.geometry_worker_threads = geometry_pool.current_num_threads() as u64;
     if args.relation_topology {
         stats.relation_topology_chunk_rows = RELATION_TOPOLOGY_CHUNK_ROWS as u64;
     }
@@ -643,7 +648,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
                             resolve_refs: &mut resolve_refs,
                             resolved: &mut resolved,
                             prepared_ways: &mut prepared_ways,
-                            geometry_pool: &geometry_pool,
+                            cpu_pool: cpu_executor.pool(),
                             node_store: node_store.as_mut(),
                             node_writer: &mut node_writer,
                             way_writer: &mut way_writer,
@@ -693,7 +698,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
                             relation_way_store.as_ref(),
                             &mut relation_writer,
                             &mut stats,
-                            &geometry_pool,
+                            cpu_executor.pool(),
                             args.relation_topology,
                             &mut last_relation_id,
                         )
@@ -707,7 +712,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
                         relation_way_store.as_ref(),
                         &mut relation_writer,
                         &mut stats,
-                        &geometry_pool,
+                        cpu_executor.pool(),
                         args.relation_topology,
                         &mut last_relation_id,
                     )
@@ -748,7 +753,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
         relation_way_store.as_ref(),
         &mut relation_writer,
         &mut stats,
-        &geometry_pool,
+        cpu_executor.pool(),
     )
     .await?;
     relation_writer.finish().await?;
@@ -769,6 +774,7 @@ pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<Geometry
     }
 
     drop(relation_way_store.take());
+    record_cpu_executor_stats(&mut stats, &cpu_executor);
     stats.total_micros = started.elapsed().as_micros() as u64;
     info!("geometry output complete: {stats:?}");
     defer_node_index_cleanup(&mut stats, node_store.as_mut());
@@ -1079,7 +1085,11 @@ fn record_built_relation_stats(stats: &mut GeometryRunStats, built: &BuiltRelati
     }
 }
 
-async fn prescan_relations(input: &GeometryInput) -> OsmPbfParquetResult<RelationPrescan> {
+async fn prescan_relations(
+    input: &GeometryInput,
+    cpu_executor: &CpuExecutor,
+    decode_concurrency: usize,
+) -> OsmPbfParquetResult<RelationPrescan> {
     let started = Instant::now();
     let object_size = input.object_size();
     let mut tail_window = INITIAL_RELATION_TAIL_WINDOW_BYTES.min(object_size);
@@ -1096,7 +1106,8 @@ async fn prescan_relations(input: &GeometryInput) -> OsmPbfParquetResult<Relatio
             .saturating_add(resync_bytes)
             .saturating_add(object_size.saturating_sub(start_offset));
 
-        let result = scan_relation_range(input, start_offset).await?;
+        let result =
+            scan_relation_range(input, start_offset, cpu_executor, decode_concurrency).await?;
         let reached_pre_relation_data =
             result.stream.leading_nodes > 0 || result.stream.leading_ways > 0;
         if start_offset == 0 || reached_pre_relation_data {
@@ -1129,6 +1140,8 @@ async fn prescan_relations(input: &GeometryInput) -> OsmPbfParquetResult<Relatio
 async fn scan_relation_range(
     input: &GeometryInput,
     start_offset: u64,
+    cpu_executor: &CpuExecutor,
+    decode_concurrency: usize,
 ) -> OsmPbfParquetResult<RelationPrescanResult> {
     // The forward stream reconstructs selected roots one bounded chunk at a
     // time. The prescan retains only the global member-way dependency set, so
@@ -1148,24 +1161,52 @@ async fn scan_relation_range(
                 OsmPbfParquetError::InvalidArgument("input ended before its OSM header".to_string())
             })?
             .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        let decoded = blob
-            .decode()
-            .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        prescan.visit_decoded(decoded)?;
+        let (decoded, _) = cpu_executor
+            .run(CpuTaskClass::Decode, move || decode_owned_blob(blob))
+            .await??;
+        cpu_executor
+            .pool()
+            .install(|| visit_prescan_blob(&mut prescan, decoded))?;
     }
 
     let reader = input.reader_at(start_offset).await?;
     let mut blob_reader = AsyncBlobReader::new(reader);
-    let stream = blob_reader.stream();
+    let decode_executor = cpu_executor.clone();
+    let stream = blob_reader
+        .stream()
+        .map(move |blob| {
+            let cpu_executor = decode_executor.clone();
+            async move {
+                let blob =
+                    blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
+                cpu_executor
+                    .run(CpuTaskClass::Decode, move || decode_owned_blob(blob))
+                    .await?
+            }
+        })
+        .buffered(decode_concurrency);
     futures_util::pin_mut!(stream);
-    while let Some(blob) = stream.next().await {
-        let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        let decoded = blob
-            .decode()
-            .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        prescan.visit_decoded(decoded)?;
+    while let Some(decoded) = stream.next().await {
+        let (decoded, _) = decoded?;
+        cpu_executor
+            .pool()
+            .install(|| visit_prescan_blob(&mut prescan, decoded))?;
     }
     prescan.finish()
+}
+
+fn visit_prescan_blob<P>(
+    prescan: &mut RelationTailPrescan<P>,
+    decoded: OwnedBlobDecode,
+) -> OsmPbfParquetResult<()>
+where
+    P: for<'a> FnMut(&osmpbf::Relation<'a>) -> bool,
+{
+    match decoded {
+        OwnedBlobDecode::Header(header) => prescan.visit_header(&header),
+        OwnedBlobDecode::Data(block) => prescan.visit_block(&block),
+        OwnedBlobDecode::Unknown(kind) => Err(OsmPbfParquetError::UnknownBlobType(kind)),
+    }
 }
 
 fn require_type_sorted(header: &osmpbf::HeaderBlock) -> OsmPbfParquetResult<()> {
@@ -1192,6 +1233,18 @@ fn record_node_index_stats(stats: &mut GeometryRunStats, store: &dyn NodeLocatio
     stats.node_index_peak_logical_file_bytes = index_stats.peak_logical_file_bytes;
     stats.node_index_growths = index_stats.growths;
     stats.node_index_path = store.backing_path().map(PathBuf::from);
+}
+
+fn record_cpu_executor_stats(stats: &mut GeometryRunStats, executor: &CpuExecutor) {
+    let executor_stats = executor.stats();
+    stats.cpu_worker_threads = executor_stats.worker_threads as u64;
+    stats.cpu_peak_owned_tasks = executor_stats.peak_owned_tasks as u64;
+    stats.cpu_decode_tasks = executor_stats.decode.tasks;
+    stats.cpu_decode_queue_micros = executor_stats.decode.queue_micros;
+    stats.cpu_decode_run_micros = executor_stats.decode.run_micros;
+    stats.cpu_parquet_tasks = executor_stats.parquet.tasks;
+    stats.cpu_parquet_queue_micros = executor_stats.parquet.queue_micros;
+    stats.cpu_parquet_run_micros = executor_stats.parquet.run_micros;
 }
 
 fn defer_node_index_cleanup(stats: &mut GeometryRunStats, store: &mut dyn NodeLocationStore) {
@@ -1256,7 +1309,7 @@ async fn process_geometry_block(
         resolve_refs,
         resolved,
         prepared_ways,
-        geometry_pool,
+        cpu_pool,
         node_store,
         node_writer,
         way_writer,
@@ -1309,7 +1362,7 @@ async fn process_geometry_block(
         resolved.clear();
         resolved.resize(resolve_refs.len(), None);
         let store: &dyn NodeLocationStore = &*node_store;
-        let pool = geometry_pool;
+        let pool = cpu_pool;
         // Both fan-outs share one `install` so the block makes a single
         // transition onto the pool rather than two.
         pool.install(|| {

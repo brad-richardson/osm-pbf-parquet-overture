@@ -2,6 +2,7 @@ use clap::Parser;
 use env_logger::{Builder, Env};
 
 use osm_pbf_parquet::OsmPbfParquetResult;
+use osm_pbf_parquet::cpu_executor::{TOKIO_IO_BLOCKING_THREADS, TOKIO_RUNTIME_THREADS};
 use osm_pbf_parquet::geometry_pipeline::{GeometryArgs, NodeBackend, geometry_driver};
 
 fn main() -> OsmPbfParquetResult<()> {
@@ -13,12 +14,14 @@ fn main() -> OsmPbfParquetResult<()> {
     let telemetry_args = args.clone();
     let worker_threads = args.get_worker_threads();
 
-    // `spawn_blocking` is shared by ordered PBF decode and owned Parquet column
-    // encode. Bound it explicitly; borrowed way and topology fork/join work
-    // uses the separately reported geometry pool at the same configured width.
+    // Tokio is the async I/O control plane. Geometry-owned synchronous work
+    // runs on the one `--worker-threads` CPU executor built by the driver. The
+    // small blocking allowance here is for object-store filesystem/DNS
+    // internals, not PBF decode or Parquet encode.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
-        .max_blocking_threads(worker_threads)
+        .worker_threads(TOKIO_RUNTIME_THREADS)
+        .max_blocking_threads(TOKIO_IO_BLOCKING_THREADS)
+        .thread_name("geometry-io")
         .enable_all()
         .build()?;
     let stats = runtime.block_on(geometry_driver(args))?;
@@ -69,12 +72,12 @@ fn main() -> OsmPbfParquetResult<()> {
             .map(|id| id.to_string())
             .unwrap_or_else(|| "null".to_string());
         phases.push(format!(
-            "    {{\"name\": \"relation_stream_and_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"input_relations\": {}, \"relation_rows\": {}, \"topology_rows\": {}, \"geometry_workers\": {}, \"topology_chunk_rows\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
+            "    {{\"name\": \"relation_stream_and_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"input_relations\": {}, \"relation_rows\": {}, \"topology_rows\": {}, \"cpu_workers\": {}, \"topology_chunk_rows\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
             stats.relation_phase_micros as f64 / 1_000_000.0,
             stats.relations,
             stats.emitted_relations,
             stats.relation_topology_rows,
-            stats.geometry_worker_threads,
+            stats.cpu_worker_threads,
             stats.relation_topology_chunk_rows,
             slowest_relation_id,
             stats.relation_topology_slowest_relation_micros,
@@ -137,8 +140,12 @@ fn main() -> OsmPbfParquetResult<()> {
                 "  \"relation_topology\": {},\n",
                 "  \"relation_topology_backend\": {},\n",
                 "  \"worker_threads\": {},\n",
-                "  \"tokio_blocking_threads\": {},\n",
-                "  \"geometry_worker_threads\": {},\n",
+                "  \"tokio_runtime_threads\": {},\n",
+                "  \"tokio_io_blocking_threads\": {},\n",
+                "  \"cpu_worker_threads\": {},\n",
+                "  \"cpu_peak_owned_tasks\": {},\n",
+                "  \"cpu_decode\": {{\"tasks\": {}, \"queue_wait_s_total\": {:.6}, \"run_s_total\": {:.6}}},\n",
+                "  \"cpu_parquet\": {{\"tasks\": {}, \"queue_wait_s_total\": {:.6}, \"run_s_total\": {:.6}}},\n",
                 "  \"node_column_encode_threads\": {},\n",
                 "  \"node_backend\": \"{}\",\n",
                 "  \"node_memory_mb\": {},\n",
@@ -157,8 +164,16 @@ fn main() -> OsmPbfParquetResult<()> {
             telemetry_args.relation_topology,
             relation_topology_backend,
             worker_threads,
-            worker_threads,
-            stats.geometry_worker_threads,
+            TOKIO_RUNTIME_THREADS,
+            TOKIO_IO_BLOCKING_THREADS,
+            stats.cpu_worker_threads,
+            stats.cpu_peak_owned_tasks,
+            stats.cpu_decode_tasks,
+            stats.cpu_decode_queue_micros as f64 / 1_000_000.0,
+            stats.cpu_decode_run_micros as f64 / 1_000_000.0,
+            stats.cpu_parquet_tasks,
+            stats.cpu_parquet_queue_micros as f64 / 1_000_000.0,
+            stats.cpu_parquet_run_micros as f64 / 1_000_000.0,
             telemetry_args.node_column_encode_threads(),
             node_backend,
             telemetry_args.node_memory_mb,
