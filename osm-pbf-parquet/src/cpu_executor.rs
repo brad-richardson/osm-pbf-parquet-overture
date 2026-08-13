@@ -2,8 +2,9 @@
 //!
 //! Tokio remains the async I/O and orchestration runtime. PBF decode, Parquet
 //! encode/compression, way construction, and relation topology all run on this
-//! one Rayon pool so `--worker-threads=N` controls one background CPU worker
-//! set rather than independently creating N-wide CPU pools in two schedulers.
+//! one Rayon pool. The production CLI runs its single-thread Tokio reactor and
+//! ordered coordinator inside one Rayon worker, so `--worker-threads=N` bounds
+//! the coordinator plus background CPU work to N threads total.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,10 +15,10 @@ use std::time::Instant;
 use futures::channel::oneshot;
 
 /// Tokio threads used only to drive async I/O and orchestration futures.
-pub const TOKIO_RUNTIME_THREADS: usize = 2;
+pub const TOKIO_RUNTIME_THREADS: usize = 1;
 /// Tokio's blocking pool remains available to object-store filesystem and DNS
 /// internals. Geometry-owned CPU work never uses it.
-pub const TOKIO_IO_BLOCKING_THREADS: usize = 8;
+pub const TOKIO_IO_BLOCKING_THREADS: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub enum CpuTaskClass {
@@ -144,6 +145,32 @@ impl CpuExecutor {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
+        // The CLI hosts Tokio on one worker from this pool. At width one there
+        // is no second worker to receive a spawned job, so run inline rather
+        // than awaiting work that only this same thread could execute.
+        if self.worker_threads() == 1 && self.inner.pool.current_thread_index().is_some() {
+            let counters = &self.inner.classes[class.index()];
+            counters.tasks.fetch_add(1, Ordering::Relaxed);
+            let active = self
+                .inner
+                .active_owned_tasks
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            self.inner
+                .peak_owned_tasks
+                .fetch_max(active, Ordering::Relaxed);
+            let started = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(operation))
+                .map_err(|payload| CpuExecutorError::Panicked(panic_message(payload)));
+            counters
+                .run_micros
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.inner
+                .active_owned_tasks
+                .fetch_sub(1, Ordering::Relaxed);
+            return result;
+        }
+
         let (sender, receiver) = oneshot::channel();
         let inner = Arc::clone(&self.inner);
         let submitted = Instant::now();
@@ -258,6 +285,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("decode exploded"));
+    }
+
+    #[test]
+    fn width_one_coordinator_runs_owned_work_inline() {
+        let executor = CpuExecutor::new(1).unwrap();
+        let driver_executor = executor.clone();
+        executor.pool().install(|| {
+            assert_eq!(driver_executor.pool().current_thread_index(), Some(0));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let current = std::thread::current().id();
+            let observed = runtime
+                .block_on(driver_executor.run(CpuTaskClass::Decode, || std::thread::current().id()))
+                .unwrap();
+            assert_eq!(observed, current);
+            assert_eq!(driver_executor.stats().peak_owned_tasks, 1);
+        });
     }
 
     #[test]

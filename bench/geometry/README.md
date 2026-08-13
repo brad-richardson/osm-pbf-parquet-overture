@@ -12,10 +12,9 @@ type=relation/*.parquet  raw columns + Polygon/MultiPolygon WKB nullable + bbox
 ```
 
 Node, way, and relation output contains every raw row; there is no
-feature-selection profile. Relation geometry remains an explicit option: when
-disabled all relation geometries are null, and when enabled selected
-`type=boundary|multipolygon` roots receive Polygon/MultiPolygon geometry while
-every other relation row remains present with null geometry. Direct
+feature-selection profile. Selected `type=boundary|multipolygon` roots receive
+Polygon/MultiPolygon geometry while every other relation row remains present
+with null geometry. Direct
 relation-member way coordinates are private local scratch and are never
 published as `type=relation_way`.
 
@@ -27,9 +26,9 @@ reference sets this writer option explicitly; its SRID-0 default would emit
 The binary reads a `Sort.Type_then_ID` PBF once, stores node coordinates in the
 selected sparse or mmap-rank backend, writes node Points, freezes the index at
 the first way, resolves and encodes ways in parallel without globally exploding
-refs, then streams the relation suffix in fixed-size ordered chunks. When
-topology is enabled, a dependency-only tail prescan identifies the way
-linework to retain; selected roots are reconstructed from the forward stream
+refs, then streams the relation suffix in fixed-size ordered chunks. A
+dependency-only tail prescan identifies the way linework to retain; selected
+roots are reconstructed from the forward stream
 instead of being retained by the prescan. DuckDB, Spark, GEOS, and Python are
 not in its production path.
 
@@ -38,7 +37,8 @@ cargo build --release --bin osm-pbf-geometry
 target/release/osm-pbf-geometry \
   --input extract.osm.pbf \
   --output osm-with-geometry \
-  --node-memory-mb 4096
+  --node-memory-mb 4096 \
+  --relation-scratch-dir /local/nvme/osm-relation-scratch
 ```
 
 ### Bounded relation topology
@@ -56,13 +56,12 @@ prescanned in full; on a type-sorted planet this is intended to touch only the
 relation tail plus a small part of the way section. The forward pass still
 retains every node coordinate because every way is part of the public output.
 
-Provide an explicit local scratch parent when relation topology is enabled:
+Provide an explicit local scratch parent:
 
 ```bash
 target/release/osm-pbf-geometry \
   --input relation-complete-extract.osm.pbf \
   --output osm-with-relations \
-  --relation-topology \
   --relation-scratch-dir /local/nvme/osm-relation-scratch \
   --relation-scratch-limit-gb 128
 ```
@@ -80,11 +79,11 @@ precision reduction, buffering, and symmetric difference. Keep
 investigation; otherwise its unique child is removed after telemetry.
 
 The prescan retains only the sorted, deduplicated dependency way IDs and its
-counters. The forward relation suffix reconstructs at most 256 owned raw roots
+counters. The forward relation suffix reconstructs at most 1,024 owned raw roots
 at a time, computes selected topology with an indexed ordered collect, and
 writes selected and ordinary rows in original ID order. Peak root/WKB memory is
-therefore bounded by one decoded PBF block plus one 256-row chunk rather than
-the total relation count. The integration fixture crosses 78 such boundaries,
+therefore bounded by one decoded PBF block plus one 1,024-row chunk rather than
+the total relation count. The integration fixture crosses 19 such boundaries,
 mixes 10,000 selected with 10,000 ordinary rows, forces Parquet file rotation,
 and requires byte-identical output at one and eight topology workers.
 
@@ -136,11 +135,10 @@ observed nodes. `--expected-nodes` avoids growth when a trusted exact census
 is already available and makes that census the run's hard node limit.
 
 `geometry.rs` remains the dependency-free E7/WKB kernel. Nodes use a stack
-`[u8; 21]` WKB value. The current way API still allocates a coordinate vector
-and WKB per way; caller-reused buffers are a straightforward hot-path
-optimization after the regional benchmark establishes
-where time is actually going. The regional packed hash index is deliberately
-not presented as the planet backend.
+`[u8; 21]` WKB value. Ordinary ways scan the resolved-ref slice twice and
+allocate only their final WKB; only relation-member ways retain a coordinate
+vector for scratch. The regional packed hash index is deliberately not
+presented as the planet backend.
 
 The remainder of this document is a chronological experiment log. Commands
 containing removed options such as `--profile` or `--output-layout` describe the
@@ -216,7 +214,8 @@ osmium sort bench/fixtures/geometry.osm -o "$work/geometry.osm.pbf"
 target/release/osm-pbf-geometry \
   --input "$work/geometry.osm.pbf" \
   --output "$work/rust" \
-  --node-memory-mb 64
+  --node-memory-mb 64 \
+  --relation-scratch-dir "$work"
 
 bench/tools/duckdb-geometry.sh \
   "$work/geometry.osm.pbf" "$work/duckdb" 4
@@ -238,8 +237,8 @@ bench/validate_geometry.py \
 `bench/fixtures/relation_geometry.osm` isolates eight relation outcomes:
 one closed outer, the same outer stitched from open ways, a hole, disjoint
 shells, a dangling member, a missing member beside a complete shell, a
-missing-only relation, and a self-crossing bowtie. Every relation carries a
-Base rule anchor, so the Rust `overture-base` profile selects all eight.
+missing-only relation, and a self-crossing bowtie. Every row is a boundary or
+multipolygon, so the current complete production path selects all eight.
 
 The expected Overture/JTS result is exact at this fixture's integer-degree
 coordinates:
@@ -275,8 +274,6 @@ osmium cat \
 target/release/osm-pbf-geometry \
   --input "$relation_work/relation_geometry.osm.pbf" \
   --output "$relation_work/rust" \
-  --profile overture-base \
-  --relation-topology \
   --node-memory-mb 64 \
   --relation-scratch-dir "$relation_work"
 ```
@@ -1745,19 +1742,17 @@ oneshot result for owned work.
 
 Production now creates one `CpuExecutor` at `--worker-threads=N`. Forward and
 relation-prescan PBF decode, Parquet page assembly/Zstd, way lookup/encoding,
-and relation topology all use those same N Rayon workers. Tokio is a fixed
-two-thread async I/O/control plane with an up-to-eight-thread blocking allowance
-for object-store filesystem and DNS internals; geometry-owned CPU jobs never use
-that blocking pool. This removes the previous N-wide Tokio blocking CPU pool
-without forcing borrowed block projections into `Arc`s or copying them.
+and relation topology all use those same N Rayon workers. The CLI hosts a
+single-thread Tokio reactor and the ordered coordinator inside one of those
+workers with `ThreadPool::install`; the remaining N-1 workers accept owned
+decode/Parquet jobs while nested fork/join can still expand across all N.
+Tokio retains two blocking helpers for object-store filesystem and DNS
+internals, but geometry-owned CPU jobs never use that blocking pool.
 
-`--worker-threads` is therefore the width of every explicitly parallel geometry
-CPU path, not a cap on the process's total OS threads. The ordered coordinator
-still constructs Arrow rows and can consume one CPU while workers encode or
-decode, and Tokio/object-store I/O threads still exist. Treating that coordinator
-as one of N total CPU slots would require moving the whole ordered state machine
-onto the executor or reserving one worker and under-filling fork/join phases;
-neither is justified by current measurements.
+`--worker-threads` therefore includes the ordered coordinator and is the hard
+width of the geometry CPU executor. Tokio does not create a separate scheduler
+thread. Object-store blocking-I/O helpers still exist outside the CPU budget;
+they wait on files/DNS and are not an alternate geometry compute pool.
 
 Telemetry reports the Tokio widths, CPU width, peak concurrently running owned
 jobs, and aggregate task count/queue/run time for decode and Parquet. A contract
@@ -1825,5 +1820,120 @@ The shared-executor work exposed or confirmed these next targets:
 5. **Validate direct object-store output.** The fixed Tokio I/O widths and
    object-store buffering have now been separated from CPU scheduling, but the
    full production result is still local-disk evidence. An S3 canary should
-   check upload concurrency, backpressure, retries, and whether two runtime
-   threads remain sufficient before making that constant configurable.
+   check upload concurrency, backpressure, retries, and whether the single
+   reactor remains sufficient before making that constant configurable.
+
+## Runtime boundary and performance-lever closure (2026-08-13)
+
+The remaining production semantic fork is gone. Relation dependency prescan,
+relation-way scratch capture, and depth-zero topology now always run; the
+`--relation-topology` flag and raw-only relation writer branch were removed.
+The scratch parent is therefore required. Sparse versus mmap-rank remains a
+deployment/resource choice, not a dataset-semantics choice.
+
+Rayon is the sole geometry CPU executor. A naive switch from Tokio's two-thread
+runtime to `new_current_thread` regressed an otherwise identical Maine ABBA by
+7.5% because the driver could enter long synchronous sections before the
+spawned writer was first polled. The production fix is an explicit first-poll
+handshake for each writer batch plus a yield at decoded-block boundaries. The
+CLI now runs that one-thread Tokio reactor/coordinator inside one ordinary
+Rayon worker using `ThreadPool::install`. That avoids both a second scheduler
+thread and Rayon's registry-leaking `use_current_thread` mode: coordinator,
+decode, Parquet, ways, and relations all share the configured N workers.
+
+Two warm Maine A/B pairs against the prior two-thread Tokio/N-worker model were
+noise-equivalent: the prior model averaged 12.566 seconds internally and the
+single-reactor model 12.617 seconds (+0.4%). Output trees were byte-identical.
+The new model's peak owned tasks was 11 at `--worker-threads=12`, direct evidence
+that the active coordinator consumes the twelfth slot. Writer spawn-to-first-
+poll maxima fell from roughly 100-220 microseconds to 3-9 microseconds. Tokio's
+two object-store blocking helpers remain outside this CPU width because local
+files have no portable async API; they are I/O waiters, not a compute pool.
+
+Poland made the accounting tradeoff visible where Maine did not. A production-
+shaped A-B-A compared the strict 12-worker model with the previous two-reactor-
+thread plus 12-Rayon-worker model, which could execute 13 geometry/coordinator
+CPU threads despite `--worker-threads=12`:
+
+| runtime ownership | prescan | node | way | relation | internal total | external total | CPU | max RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| prior effective N+1 | 7.469s | 51.374s | 78.816s | 31.578s | 169.239s | 169.60s | 440.83s | 6.37 GiB |
+| strict N, two-run mean | 6.723s | 60.256s | 80.242s | 31.674s | 178.900s | 179.29s | 440.04s | 6.34 GiB |
+
+Strict accounting is 5.7% slower in wall time, while CPU is down 0.2% and RSS
+is down 0.4%. Almost all of the wall difference is the node phase (+17.3%);
+way is +1.8% and relation is +0.3%. Phase CPU remains effectively unchanged,
+so the strict model is not doing more work: the ordered coordinator now
+correctly occupies one of the 12 slots while node decode and Parquet compete
+for the other 11. Both strict samples emitted byte-identical output to the
+prior model, and peak owned work was exactly 11. The strict model remains the
+production choice because the configured worker count is now a truthful
+resource contract rather than a throughput hint with a hidden extra CPU.
+
+No additional concurrency dependency improves this boundary today.
+`tokio-rayon` implements the same Rayon-spawn/oneshot bridge already provided
+by `CpuExecutor`, but without this pipeline's class telemetry and error
+context. Crossbeam's bounded MPMC channels would become useful if local and
+cloud output were deliberately split behind a long-lived I/O actor; adding
+that actor now would duplicate the object-store path without addressing a
+measured bottleneck. Direct `std::thread` workers would recreate a subset of
+Rayon's scheduling, and an io_uring runtime would require a separate Linux-
+specific local-file implementation while leaving S3 on the existing async
+stack. Keep these as future architectural options, not production dependencies.
+
+The four local performance levers above are now implemented:
+
+1. Relation telemetry separates lookup/decode, greedy assembly, and
+   overlay/WKB aggregate worker time; bounded-chunk build, ordered write, and
+   relation snapshot wall time; overlay-empty outcomes; and phase-scoped
+   process CPU, I/O bytes, and Linux major faults.
+2. Production relation assembly consumes decoded owned coordinate vectors
+   directly. It no longer builds a temporary hash map, clones every line,
+   sorts positions, or repeats deduplication already performed by the selected
+   relation snapshot. The general callback API remains as the test oracle.
+3. Ordinary ways now scan the resolved-ref slice twice and allocate only the
+   final WKB. Only direct relation-member ways retain a coordinate vector for
+   the scratch store (plus the single mixed node/way transition block).
+4. Per-partition writer telemetry now separates sampled Arrow row append,
+   batch finish/assembly, spawn-to-first-poll delay, Parquet encode, serial row
+   group assembly, object-store drain, commit, driver-visible backpressure,
+   close, and encoder memory. These spans overlap and are deliberately not
+   presented as additive phase components.
+
+The combined allocation changes preserved byte identity against the prior
+shared-executor binary on Maine. A two-run ABBA averaged 13.02 seconds before
+and 12.87 seconds after (-1.1%), with user CPU down 0.7% and peak RSS down about
+4%. The phase telemetry then exposed a bounded-chunk barrier around long-tail
+relations. Raising the relation window from 256 to 1,024 rows reduced Maine's
+three-run mean relation phase from 3.37 to 2.78 seconds (-17.2%) and total wall
+from 12.98 to 12.78 seconds (-1.5%), with effectively unchanged CPU and RSS.
+All 15,791 relation IDs and nullable WKB values matched exactly; physical
+Parquet bytes changed because the larger window changes deterministic batch
+boundaries.
+
+A cold production-shaped Poland confirmation emitted the known 340,508,438
+nodes, 44,495,932 ways, and 542,661 relations. Its node and way phases are not a
+valid warm A/B, but relation topology completed in 31.686 seconds versus 44.443
+seconds in the prior shared-executor run (-28.7%). Of 86.72 process CPU-seconds
+in that phase, aggregate worker time was 72.67 seconds in overlay/WKB, 1.09 in
+ring assembly, and 0.56 in relation-store lookup/decode; chunk-build wall was
+28.05 of 31.69 seconds. This makes overlay scheduling/algorithm work the next
+relation priority. Relation row conversion and lookup indexing are no longer
+credible first-order targets.
+
+The same Poland telemetry shows the next whole-pipeline priority: the way phase
+spent 32.88 seconds in parallel ref lookup/root encoding, 61.24 seconds in the
+ordered coordinator, and 26.43 seconds of that coordinator wall waiting for a
+writer whose Parquet jobs accumulated 74.76 seconds. Before changing geometry
+again, investigate the wide Arrow/Parquet way path: builder reserve/reuse,
+nested-column encoding balance, and row-group memory. Direct S3 validation is
+the only item above intentionally deferred.
+
+The strict worker-budget Poland A-B-A refines that order. First recover node
+decode/coordinator/Parquet overlap without adding capacity outside N; the node
+phase alone accounts for nearly all of the strict-budget wall cost. Second,
+keep the way Arrow/Parquet investigation: the final strict samples still spent
+37.78-42.81 seconds of ordered-driver time waiting for a writer whose encode
+span was about 75 seconds. Third, attack relation overlay scheduling and its
+long tail; owned assembly and lookup are now sub-second aggregate components.
+The deferred direct-S3 canary remains fourth.

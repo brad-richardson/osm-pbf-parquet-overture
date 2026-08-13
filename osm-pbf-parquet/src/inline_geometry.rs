@@ -11,6 +11,7 @@
 
 use std::path::absolute;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::builder::{BinaryBuilder, Float64Builder};
 use arrow_array::{ArrayRef, RecordBatch, StructArray};
@@ -35,6 +36,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::ColumnPath;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
 use url::Url;
 
 use log::info;
@@ -49,6 +51,7 @@ const DEFAULT_RECORD_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_FILE_BYTES: usize = 500 * 1024 * 1024;
 const DEFAULT_OBJECT_STORE_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_OBJECT_STORE_MAX_CONCURRENCY: usize = 8;
+const ROW_APPEND_SAMPLE_INTERVAL: u64 = 4096;
 
 /// Output and batching controls for one raw-OSM Hive partition.
 #[derive(Clone, Debug)]
@@ -62,11 +65,11 @@ pub struct InlineGeometryOptions {
     /// Force each Arrow record batch to a completed Parquet row group. Spatial
     /// multiplexers enable this to bound encoder memory per active lane.
     pub flush_row_group_after_batch: bool,
-    /// Maximum number of blocking tasks used to encode one row group's leaf
-    /// columns. One is the serial reference path. Wider encoding is worthwhile
-    /// while nodes stream straight through, but each lane holds encoder buffers,
-    /// so callers should keep this small and leave it at one for page-cache-bound
-    /// partitions such as ways.
+    /// Maximum number of shared CPU-executor tasks used to encode one row
+    /// group's leaf columns. One is the serial reference path. Wider encoding
+    /// is worthwhile while nodes stream straight through, but each lane holds
+    /// encoder buffers, so callers should keep this small and leave it at one
+    /// for page-cache-bound partitions such as ways.
     pub column_encode_threads: usize,
     /// Multipart part/buffer size retained by the direct object-store writer.
     pub object_store_buffer_bytes: usize,
@@ -413,6 +416,14 @@ struct ParallelParquetFile {
     sink: BufWriter,
     column_encode_threads: usize,
     cpu_executor: CpuExecutor,
+    unreported_row_group_assembly_micros: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ParallelParquetCloseStats {
+    row_group_assembly_micros: u64,
+    object_store_drain_micros: u64,
+    object_store_commit_micros: u64,
 }
 
 impl ParallelParquetFile {
@@ -449,6 +460,7 @@ impl ParallelParquetFile {
             sink,
             column_encode_threads,
             cpu_executor,
+            unreported_row_group_assembly_micros: 0,
         })
     }
 
@@ -544,32 +556,50 @@ impl ParallelParquetFile {
             close_column_writers(writers, self.column_encode_threads, &self.cpu_executor).await?
         };
 
+        let assembly_started = Instant::now();
         let mut row_group = self.writer.next_row_group()?;
         for chunk in chunks {
             chunk.append_to_row_group(&mut row_group)?;
         }
         row_group.close()?;
+        self.unreported_row_group_assembly_micros = self
+            .unreported_row_group_assembly_micros
+            .saturating_add(elapsed_micros(assembly_started));
         self.buffered_rows = 0;
         Ok(())
     }
 
     /// Hand everything the Parquet writer has emitted to the object store.
-    async fn drain(&mut self) -> OsmPbfParquetResult<()> {
+    async fn drain(&mut self) -> OsmPbfParquetResult<u64> {
         let buffer = std::mem::take(self.writer.inner_mut());
         if buffer.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let started = Instant::now();
         self.sink.write_all(&buffer).await?;
-        Ok(())
+        Ok(elapsed_micros(started))
     }
 
-    async fn close(mut self, geo_metadata: KeyValue) -> OsmPbfParquetResult<()> {
+    fn take_row_group_assembly_micros(&mut self) -> u64 {
+        std::mem::take(&mut self.unreported_row_group_assembly_micros)
+    }
+
+    async fn close(
+        mut self,
+        geo_metadata: KeyValue,
+    ) -> OsmPbfParquetResult<ParallelParquetCloseStats> {
         self.writer.append_key_value_metadata(geo_metadata);
         self.flush_row_group().await?;
         self.writer.finish()?;
-        self.drain().await?;
+        let object_store_drain_micros = self.drain().await?;
+        let commit_started = Instant::now();
         self.sink.shutdown().await?;
-        Ok(())
+        let object_store_commit_micros = elapsed_micros(commit_started);
+        Ok(ParallelParquetCloseStats {
+            row_group_assembly_micros: self.take_row_group_assembly_micros(),
+            object_store_drain_micros,
+            object_store_commit_micros,
+        })
     }
 }
 
@@ -625,15 +655,12 @@ fn encode_field(
 
 /// Encode one batch into a row group's leaf writers.
 ///
-/// Either way the work leaves the ordered driver future, which is the whole
-/// pipeline's single core. `threads` bounds the number of blocking tasks; the
-/// writers are reassembled in schema order and each leaf sees its values in
-/// batch order, so the encoded bytes are the same at every width and match what
-/// `ArrowRowGroupWriter::write` would have produced.
-///
-/// These are ordinary blocking tasks rather than a second thread pool. The
-/// useful width is bounded by the field count and the heaviest column, not by
-/// how many threads Tokio's blocking pool happens to offer.
+/// Either way the work leaves the ordered driver future. `threads` bounds the
+/// number of jobs submitted to the one shared CPU executor; writers are
+/// reassembled in schema order and each leaf sees its values in batch order, so
+/// the encoded bytes are the same at every width and match what
+/// `ArrowRowGroupWriter::write` would have produced. The useful width is bounded
+/// by the field count and the heaviest column.
 async fn encode_batch_columns(
     writers: Vec<ArrowColumnWriter>,
     schema: &Schema,
@@ -776,9 +803,61 @@ async fn close_column_writers(
     Ok(chunks.into_iter().map(|(_, chunk)| chunk).collect())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InlineGeometryWriterStats {
+    /// Non-empty Arrow record batches successfully constructed.
+    pub batches: u64,
+    /// Successfully appended rows, whether or not their batch has flushed yet.
+    pub rows: u64,
+    /// Rows whose synchronous Arrow append path was timed. Sampling avoids a
+    /// clock read on every hot-path row; this is an observed subset, not an
+    /// extrapolated total.
+    pub row_append_sampled_rows: u64,
+    /// Observed append time for the sampled rows only.
+    pub row_append_sample_nanos: u64,
+    pub row_append_sample_max_nanos: u64,
+    /// Caller-thread time finishing Arrow builders and constructing batches.
+    /// This can overlap the preceding batch's background encode and drain.
+    pub batch_build_micros: u64,
+    /// Sum of delay from `tokio::spawn` submission until each batch task is
+    /// first polled. This is orchestration latency, not CPU-executor queueing.
+    pub writer_task_schedule_wait_micros: u64,
+    /// Longest scheduling delay observed for one background batch task.
+    pub writer_task_schedule_wait_max_micros: u64,
+    /// Background-task wall time in Parquet column encode and row-group write.
+    /// This can overlap driver work and therefore is not additive with wall
+    /// time or [`Self::driver_wait_micros`].
+    pub encode_await_micros: u64,
+    /// Serial time attaching completed column chunks to Parquet row groups.
+    /// It is a subset of either `encode_await_micros` or `close_micros`.
+    pub row_group_assembly_micros: u64,
+    /// Background-task wall time draining completed batch bytes into the
+    /// object-store buffer, including the final drain during file close.
+    pub object_store_drain_micros: u64,
+    /// Object-store sink shutdown/commit time during file close. It is also a
+    /// subset of `close_micros`.
+    pub object_store_commit_micros: u64,
+    /// Caller wall time awaiting a previously submitted background batch.
+    /// This is the unhidden tail of encode/drain, not total background time.
+    pub driver_wait_micros: u64,
+    /// Caller wall time closing files, including final row-group encode,
+    /// footer creation, final object-store drain, and sink shutdown.
+    pub close_micros: u64,
+    pub peak_parquet_memory_bytes: usize,
+    pub peak_in_progress_parquet_bytes: usize,
+}
+
 struct ActiveFile {
     file: ParallelParquetFile,
     summary: GeometrySummary,
+}
+
+struct PendingWriteResult {
+    active: ActiveFile,
+    writer_task_schedule_wait_micros: u64,
+    encode_await_micros: u64,
+    row_group_assembly_micros: u64,
+    object_store_drain_micros: u64,
 }
 
 /// Asynchronous raw-OSM + geometry Parquet sink with synchronous row input.
@@ -795,13 +874,8 @@ pub struct InlineGeometryWriter {
     pending_rows: usize,
     active_file: Option<ActiveFile>,
     /// The single batch whose encode is in flight, if any.
-    pending_write: Option<tokio::task::JoinHandle<OsmPbfParquetResult<ActiveFile>>>,
-    peak_parquet_memory_bytes: usize,
-    /// Time the driver spent blocked on the in-flight encode. Near zero means
-    /// the driver is the constraint; large means the writer is, and making the
-    /// driver cheaper cannot help until encode is parallelized.
-    pending_wait_micros: u64,
-    peak_in_progress_parquet_bytes: usize,
+    pending_write: Option<tokio::task::JoinHandle<OsmPbfParquetResult<PendingWriteResult>>>,
+    stats: InlineGeometryWriterStats,
     closed: bool,
 }
 
@@ -879,9 +953,7 @@ impl InlineGeometryWriter {
             pending_rows: 0,
             active_file: None,
             pending_write: None,
-            peak_parquet_memory_bytes: 0,
-            pending_wait_micros: 0,
-            peak_in_progress_parquet_bytes: 0,
+            stats: InlineGeometryWriterStats::default(),
             closed: false,
         }
     }
@@ -914,20 +986,24 @@ impl InlineGeometryWriter {
             .map_or(0, |active| active.file.memory_size())
     }
 
-    /// High-water mark sampled immediately after a batch is encoded and before
-    /// an explicitly bounded row-group flush releases its encoder buffers.
+    /// Compatibility accessor for caller time blocked on pending batch tasks.
     pub fn pending_wait_micros(&self) -> u64 {
-        self.pending_wait_micros
+        self.stats.driver_wait_micros
     }
 
+    /// High-water mark sampled after each completed background batch task.
     pub fn peak_parquet_memory_bytes(&self) -> usize {
-        self.peak_parquet_memory_bytes
+        self.stats.peak_parquet_memory_bytes
     }
 
     /// High-water estimate of one encoded row group's size before it is
     /// flushed to the async object-store sink.
     pub fn peak_in_progress_parquet_bytes(&self) -> usize {
-        self.peak_in_progress_parquet_bytes
+        self.stats.peak_in_progress_parquet_bytes
+    }
+
+    pub(crate) fn stats(&self) -> InlineGeometryWriterStats {
+        self.stats
     }
 
     /// Add an ordinary (non-dense) node and its already-built geometry.
@@ -1072,6 +1148,7 @@ impl InlineGeometryWriter {
             parsed_geometry,
             estimated_bytes,
         } = row;
+        let append_sample_started = self.row_append_sample_started();
         self.osm.append_row(
             id,
             osm_type,
@@ -1102,6 +1179,8 @@ impl InlineGeometryWriter {
         }
         self.pending_bytes = self.pending_bytes.saturating_add(estimated_bytes);
         self.pending_rows += 1;
+        self.stats.rows = self.stats.rows.saturating_add(1);
+        self.record_row_append_sample(append_sample_started);
         Ok(())
     }
 
@@ -1189,6 +1268,7 @@ impl InlineGeometryWriter {
                 self.options.partition
             )));
         }
+        let append_sample_started = self.row_append_sample_started();
         let raw_bytes = self.osm.append_row(
             id,
             osm_type,
@@ -1221,7 +1301,27 @@ impl InlineGeometryWriter {
                 .saturating_add(geometry.map_or(0, <[u8]>::len)),
         );
         self.pending_rows += 1;
+        self.stats.rows = self.stats.rows.saturating_add(1);
+        self.record_row_append_sample(append_sample_started);
         Ok(())
+    }
+
+    fn row_append_sample_started(&self) -> Option<Instant> {
+        self.stats
+            .rows
+            .is_multiple_of(ROW_APPEND_SAMPLE_INTERVAL)
+            .then(Instant::now)
+    }
+
+    fn record_row_append_sample(&mut self, started: Option<Instant>) {
+        let Some(started) = started else {
+            return;
+        };
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.row_append_sampled_rows = self.stats.row_append_sampled_rows.saturating_add(1);
+        self.stats.row_append_sample_nanos =
+            self.stats.row_append_sample_nanos.saturating_add(nanos);
+        self.stats.row_append_sample_max_nanos = self.stats.row_append_sample_max_nanos.max(nanos);
     }
 
     /// Flush the pending batch when it has reached its configured target.
@@ -1253,7 +1353,7 @@ impl InlineGeometryWriter {
         info!(
             "{} writer: driver blocked {} ms waiting on encode",
             self.options.partition.as_str(),
-            self.pending_wait_micros / 1000
+            self.stats.driver_wait_micros / 1000
         );
         self.closed = true;
         self.close_active_file().await
@@ -1310,13 +1410,40 @@ impl InlineGeometryWriter {
         let Some(handle) = self.pending_write.take() else {
             return Ok(());
         };
-        let waited = std::time::Instant::now();
-        let active = handle.await??;
-        self.pending_wait_micros += waited.elapsed().as_micros() as u64;
-        self.peak_parquet_memory_bytes = self
+        let waited = Instant::now();
+        let joined = handle.await;
+        self.stats.driver_wait_micros = self
+            .stats
+            .driver_wait_micros
+            .saturating_add(elapsed_micros(waited));
+        let completed = joined??;
+        self.stats.writer_task_schedule_wait_micros = self
+            .stats
+            .writer_task_schedule_wait_micros
+            .saturating_add(completed.writer_task_schedule_wait_micros);
+        self.stats.writer_task_schedule_wait_max_micros = self
+            .stats
+            .writer_task_schedule_wait_max_micros
+            .max(completed.writer_task_schedule_wait_micros);
+        self.stats.encode_await_micros = self
+            .stats
+            .encode_await_micros
+            .saturating_add(completed.encode_await_micros);
+        self.stats.row_group_assembly_micros = self
+            .stats
+            .row_group_assembly_micros
+            .saturating_add(completed.row_group_assembly_micros);
+        self.stats.object_store_drain_micros = self
+            .stats
+            .object_store_drain_micros
+            .saturating_add(completed.object_store_drain_micros);
+        let active = completed.active;
+        self.stats.peak_parquet_memory_bytes = self
+            .stats
             .peak_parquet_memory_bytes
             .max(active.file.memory_size());
-        self.peak_in_progress_parquet_bytes = self
+        self.stats.peak_in_progress_parquet_bytes = self
+            .stats
             .peak_in_progress_parquet_bytes
             .max(active.file.in_progress_size());
         let file_bytes = active.file.bytes_written() + active.file.in_progress_size();
@@ -1334,6 +1461,7 @@ impl InlineGeometryWriter {
 
         // Build the batch first: it reads only the builders, so it overlaps the
         // encode of the batch before it.
+        let batch_started = Instant::now();
         let raw = self.osm.finish()?;
         debug_assert_eq!(raw.num_rows(), self.pending_rows);
         let mut columns = raw.columns().to_vec();
@@ -1342,6 +1470,11 @@ impl InlineGeometryWriter {
             columns.push(Arc::new(bboxes.finish()?) as ArrayRef);
         }
         let batch = RecordBatch::try_new(inline_geometry_schema(&self.options.partition), columns)?;
+        self.stats.batch_build_micros = self
+            .stats
+            .batch_build_micros
+            .saturating_add(elapsed_micros(batch_started));
+        self.stats.batches = self.stats.batches.saturating_add(1);
         let summary = std::mem::take(&mut self.pending_summary);
         self.pending_bytes = 0;
         self.pending_rows = 0;
@@ -1366,14 +1499,36 @@ impl InlineGeometryWriter {
         // it off the ordered driver lets the next batch's rows be constructed
         // while the current batch is encoded.
         let flush_row_group = self.options.flush_row_group_after_batch;
+        let task_submitted = Instant::now();
+        let (task_started, task_started_rx) = oneshot::channel();
         self.pending_write = Some(tokio::spawn(async move {
+            let writer_task_schedule_wait_micros = elapsed_micros(task_submitted);
+            let _ = task_started.send(());
+            let encode_started = Instant::now();
             active.file.write_batch(&batch).await?;
             if flush_row_group {
                 active.file.flush_row_group().await?;
             }
-            active.file.drain().await?;
-            OsmPbfParquetResult::Ok(active)
+            let encode_await_micros = elapsed_micros(encode_started);
+            let row_group_assembly_micros = active.file.take_row_group_assembly_micros();
+            let object_store_drain_micros = active.file.drain().await?;
+            OsmPbfParquetResult::Ok(PendingWriteResult {
+                active,
+                writer_task_schedule_wait_micros,
+                encode_await_micros,
+                row_group_assembly_micros,
+                object_store_drain_micros,
+            })
         }));
+        // `tokio::spawn` does not poll synchronously. Wait only for the first
+        // poll so the I/O orchestrator can submit Parquet work to Rayon before
+        // the ordered coordinator enters another synchronous block.
+        if task_started_rx.await.is_err() {
+            self.join_pending_write().await?;
+            return Err(OsmPbfParquetError::InvalidArgument(
+                "writer task ended before its first poll".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -1387,9 +1542,31 @@ impl InlineGeometryWriter {
                 .summary
                 .geoparquet_metadata(self.options.partition != OSMType::Node),
         );
-        active.file.close(geo_metadata).await?;
+        let close_started = Instant::now();
+        let result = active.file.close(geo_metadata).await;
+        self.stats.close_micros = self
+            .stats
+            .close_micros
+            .saturating_add(elapsed_micros(close_started));
+        let close = result?;
+        self.stats.row_group_assembly_micros = self
+            .stats
+            .row_group_assembly_micros
+            .saturating_add(close.row_group_assembly_micros);
+        self.stats.object_store_drain_micros = self
+            .stats
+            .object_store_drain_micros
+            .saturating_add(close.object_store_drain_micros);
+        self.stats.object_store_commit_micros = self
+            .stats
+            .object_store_commit_micros
+            .saturating_add(close.object_store_commit_micros);
         Ok(())
     }
+}
+
+fn elapsed_micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 fn bbox_fields() -> Fields {
@@ -1513,6 +1690,7 @@ impl From<Bounds> for InlineBounds {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use arrow_array::{Array, BinaryArray, Float64Array, Int64Array, RecordBatchReader};
     use bytes::Bytes;
@@ -1712,6 +1890,54 @@ mod tests {
     }
 
     #[test]
+    fn writer_flush_first_polls_task_before_returning() {
+        runtime().block_on(async {
+            let store = Arc::new(InMemory::new());
+            let mut writer = InlineGeometryWriter::with_object_store(
+                options(OSMType::Node),
+                cpu_executor(),
+                store,
+                Path::from("telemetry"),
+            )
+            .unwrap();
+            writer
+                .add_owned(
+                    OwnedInlineRow::from_parts(
+                        1,
+                        OSMType::Node,
+                        Vec::new(),
+                        Some(43.0),
+                        Some(-70.0),
+                        Vec::new(),
+                        Vec::new(),
+                        OwnedInlineMetadata::default(),
+                        Some(point(-70.0, 43.0)),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let flush_started = Instant::now();
+            writer.flush().await.unwrap();
+            let flush_micros = elapsed_micros(flush_started);
+
+            // Blocking after `flush` must not become spawn-to-first-poll delay:
+            // `flush` handshakes with the spawned task before it returns.
+            std::thread::sleep(Duration::from_millis(3));
+            writer.finish().await.unwrap();
+
+            let stats = writer.stats();
+            assert_eq!(stats.rows, 1);
+            assert_eq!(stats.batches, 1);
+            assert!(stats.writer_task_schedule_wait_max_micros <= flush_micros);
+            assert!(
+                stats.writer_task_schedule_wait_max_micros
+                    <= stats.writer_task_schedule_wait_micros
+            );
+            assert_eq!(writer.pending_wait_micros(), stats.driver_wait_micros);
+        });
+    }
+
+    #[test]
     fn writes_raw_columns_geometry_bbox_and_covering_metadata() {
         runtime().block_on(async {
             let store = Arc::new(InMemory::new());
@@ -1730,8 +1956,24 @@ mod tests {
                 .add_owned(row(11, OSMType::Way, None))
                 .unwrap();
             writer.finish().await.unwrap();
-            assert!(writer.peak_parquet_memory_bytes() > 0);
-            assert!(writer.peak_in_progress_parquet_bytes() > 0);
+            let stats = writer.stats();
+            assert_eq!(stats.rows, 2);
+            assert_eq!(stats.batches, 1);
+            assert_eq!(writer.pending_wait_micros(), stats.driver_wait_micros);
+            assert_eq!(
+                writer.peak_parquet_memory_bytes(),
+                stats.peak_parquet_memory_bytes
+            );
+            assert_eq!(
+                writer.peak_in_progress_parquet_bytes(),
+                stats.peak_in_progress_parquet_bytes
+            );
+            assert!(stats.peak_parquet_memory_bytes > 0);
+            assert!(stats.peak_in_progress_parquet_bytes > 0);
+            assert!(
+                stats.writer_task_schedule_wait_max_micros
+                    <= stats.writer_task_schedule_wait_micros
+            );
 
             let bytes = object_bytes(&store, "wide/type=way/way_0000.zstd.parquet").await;
             assert_eq!(
@@ -1957,6 +2199,13 @@ mod tests {
                 )
                 .unwrap();
             writer.finish().await.unwrap();
+            let stats = writer.stats();
+            assert_eq!(stats.rows, 2);
+            assert_eq!(stats.batches, 2);
+            assert!(
+                stats.writer_task_schedule_wait_max_micros
+                    <= stats.writer_task_schedule_wait_micros
+            );
 
             for number in [0, 1] {
                 let path = Path::from(format!("wide/type=node/node_b003_{number:04}.zstd.parquet"));
@@ -2020,6 +2269,7 @@ mod tests {
             )
             .unwrap();
             writer.finish().await.unwrap();
+            assert_eq!(writer.stats(), InlineGeometryWriterStats::default());
             assert!(
                 writer
                     .add_owned(

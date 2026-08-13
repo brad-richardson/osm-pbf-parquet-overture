@@ -20,11 +20,15 @@ fn output_dir(label: &str) -> PathBuf {
 }
 
 fn run(input: &Path, output: &Path) -> std::process::ExitStatus {
+    let scratch = output.with_extension("relation-scratch");
+    std::fs::create_dir_all(&scratch).expect("failed to create relation scratch parent");
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
         .arg("--input")
         .arg(input)
         .arg("--output")
         .arg(output)
+        .arg("--relation-scratch-dir")
+        .arg(scratch)
         .arg("--worker-threads")
         .arg("2")
         .arg("--node-memory-mb")
@@ -50,7 +54,6 @@ fn run_relation_topology(
         .arg(input)
         .arg("--output")
         .arg(output)
-        .arg("--relation-topology")
         .arg("--relation-scratch-dir")
         .arg(scratch)
         .arg("--relation-scratch-limit-gb")
@@ -91,6 +94,10 @@ fn run_mmap_rank(input: &Path, output: &Path, scratch: &Path) -> std::process::E
         .arg("--node-scratch-dir")
         .arg(scratch)
         .arg("--node-scratch-limit-gb")
+        .arg("1")
+        .arg("--relation-scratch-dir")
+        .arg(scratch)
+        .arg("--relation-scratch-limit-gb")
         .arg("1");
     command
         .status()
@@ -176,7 +183,7 @@ fn sorted_nodes_ways_and_relations_stream_inline() {
     );
     assert!(
         relation_rows[0].1.is_none(),
-        "relations without topology must retain their row with null geometry"
+        "ordinary relations must retain their row with null geometry"
     );
 
     // A rerun must not leave stale higher-numbered files from old output.
@@ -300,9 +307,9 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     assert!(telemetry.contains("\"null_relations\": 2"));
     assert!(telemetry.contains("\"cpu_workers\": 1"));
     assert!(telemetry.contains("\"cpu_worker_threads\": 1"));
-    assert!(telemetry.contains("\"tokio_runtime_threads\": 2"));
-    assert!(telemetry.contains("\"tokio_io_blocking_threads\": 8"));
-    assert!(telemetry.contains("\"topology_chunk_rows\": 256"));
+    assert!(telemetry.contains("\"tokio_runtime_threads\": 1"));
+    assert!(telemetry.contains("\"tokio_io_blocking_threads\": 2"));
+    assert!(telemetry.contains("\"topology_chunk_rows\": 1024"));
 
     let parallel_output = output_dir("geometry-relation-topology-parallel-output");
     let parallel_scratch = output_dir("geometry-relation-topology-parallel-scratch");
@@ -463,11 +470,15 @@ fn run_with_decode_concurrency(
     output: &Path,
     config: ConcurrencyConfig,
 ) -> std::process::ExitStatus {
+    let scratch = output.with_extension("relation-scratch");
+    std::fs::create_dir_all(&scratch).expect("failed to create relation scratch parent");
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
         .arg("--input")
         .arg(input)
         .arg("--output")
         .arg(output)
+        .arg("--relation-scratch-dir")
+        .arg(scratch)
         .arg("--decode-concurrency")
         .arg(config.decode_concurrency.to_string())
         // Force batch and file rotation on a fixture small enough to run in a
@@ -541,7 +552,7 @@ fn output_bytes_do_not_depend_on_concurrency() {
 #[test]
 fn relation_topology_output_bytes_do_not_depend_on_workers() {
     // 20,000 interleaved selected/raw rows: 78 boundaries at
-    // RELATION_TOPOLOGY_CHUNK_ROWS = 256. The small fixture crosses none,
+    // RELATION_TOPOLOGY_CHUNK_ROWS = 1024. The small fixture crosses none,
     // so it passes against an implementation that reverses chunk order or
     // drops every chunk after the first.
     let input =
@@ -575,8 +586,8 @@ fn relation_topology_output_bytes_do_not_depend_on_workers() {
     );
     let emitted = relations_emitted(&serial_telemetry);
     assert!(
-        emitted > 256,
-        "fixture emitted {emitted} relations; it must exceed the 256-row chunk size"
+        emitted > 1024,
+        "fixture emitted {emitted} relations; it must exceed the 1024-row chunk size"
     );
     let relation_files = output_bytes(&serial)
         .iter()

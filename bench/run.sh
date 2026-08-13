@@ -129,7 +129,7 @@ tool_version() { # tool -> "<resolved> | <version>"
             echo "$bin | $("$bin" --version 2>&1 | head -1)" ;;
         rust-geometry)
             local bin="${OSM_PBF_GEOMETRY_BIN:-$BENCH_DIR/../target/release/osm-pbf-geometry}"
-            echo "$bin | $("$bin" --version 2>&1 | head -1) | output_layout=inline-id, node_backend=${RUST_GEOMETRY_NODE_BACKEND:-sparse}, node_memory_mb=${RUST_GEOMETRY_NODE_MEMORY_MB:-4096}, expected_nodes=${RUST_GEOMETRY_EXPECTED_NODES:-auto}, node_scratch_limit_gib=${RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB:-128}, relation_topology=${RUST_GEOMETRY_RELATION_TOPOLOGY:-0}" ;;
+            echo "$bin | $("$bin" --version 2>&1 | head -1) | output_layout=inline-id, node_backend=${RUST_GEOMETRY_NODE_BACKEND:-sparse}, node_memory_mb=${RUST_GEOMETRY_NODE_MEMORY_MB:-4096}, expected_nodes=${RUST_GEOMETRY_EXPECTED_NODES:-auto}, node_scratch_limit_gib=${RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB:-128}, relation_topology=always" ;;
         duckdb|duckdb-s3)
             local bin="${DUCKDB_BIN:-duckdb}"
             echo "$bin | $("$bin" -csv -noheader -c 'select version();' 2>/dev/null || echo unknown)" ;;

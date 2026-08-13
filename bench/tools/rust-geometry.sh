@@ -3,8 +3,7 @@
 # Env: OSM_PBF_GEOMETRY_BIN, RUST_GEOMETRY_NODE_BACKEND,
 # RUST_GEOMETRY_NODE_MEMORY_MB, RUST_GEOMETRY_EXPECTED_NODES,
 # RUST_GEOMETRY_NODE_SCRATCH_DIR, RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB,
-# RUST_GEOMETRY_KEEP_NODE_INDEX, RUST_GEOMETRY_RELATION_TOPOLOGY,
-# RUST_GEOMETRY_RELATION_SCRATCH_DIR,
+# RUST_GEOMETRY_KEEP_NODE_INDEX, RUST_GEOMETRY_RELATION_SCRATCH_DIR,
 # RUST_GEOMETRY_RELATION_SCRATCH_LIMIT_GB,
 # RUST_GEOMETRY_KEEP_RELATION_STORE,
 # RUST_GEOMETRY_COMPRESSION, RUST_GEOMETRY_INPUT_BUFFER_SIZE_MB,
@@ -19,6 +18,7 @@ WORKERS="$3"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${OSM_PBF_GEOMETRY_BIN:-$DIR/../../target/release/osm-pbf-geometry}"
 NODE_BACKEND="${RUST_GEOMETRY_NODE_BACKEND:-sparse}"
+: "${RUST_GEOMETRY_RELATION_SCRATCH_DIR:?RUST_GEOMETRY_RELATION_SCRATCH_DIR is required}"
 
 args=(
     --input "$INPUT"
@@ -29,6 +29,8 @@ args=(
     --input-buffer-size-mb "${RUST_GEOMETRY_INPUT_BUFFER_SIZE_MB:-16}"
     --record-batch-target-mb "${RUST_GEOMETRY_RECORD_BATCH_TARGET_MB:-64}"
     --file-target-mb "${RUST_GEOMETRY_FILE_TARGET_MB:-500}"
+    --relation-scratch-dir "$RUST_GEOMETRY_RELATION_SCRATCH_DIR"
+    --relation-scratch-limit-gb "${RUST_GEOMETRY_RELATION_SCRATCH_LIMIT_GB:-128}"
 )
 if [[ -n "${RUST_GEOMETRY_MAX_ROW_GROUP_COUNT:-}" ]]; then
     args+=(--max-row-group-count "$RUST_GEOMETRY_MAX_ROW_GROUP_COUNT")
@@ -48,16 +50,8 @@ else
         args+=(--expected-nodes "$RUST_GEOMETRY_EXPECTED_NODES")
     fi
 fi
-if [[ "${RUST_GEOMETRY_RELATION_TOPOLOGY:-0}" == "1" ]]; then
-    : "${RUST_GEOMETRY_RELATION_SCRATCH_DIR:?RUST_GEOMETRY_RELATION_SCRATCH_DIR is required for relation topology}"
-    args+=(
-        --relation-topology
-        --relation-scratch-dir "$RUST_GEOMETRY_RELATION_SCRATCH_DIR"
-        --relation-scratch-limit-gb "${RUST_GEOMETRY_RELATION_SCRATCH_LIMIT_GB:-128}"
-    )
-    if [[ "${RUST_GEOMETRY_KEEP_RELATION_STORE:-0}" == "1" ]]; then
-        args+=(--keep-relation-store)
-    fi
+if [[ "${RUST_GEOMETRY_KEEP_RELATION_STORE:-0}" == "1" ]]; then
+    args+=(--keep-relation-store)
 fi
 
 exec "$BIN" "${args[@]}"

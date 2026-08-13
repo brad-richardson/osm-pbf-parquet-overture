@@ -184,6 +184,115 @@ where
     encode_resolved_way_wkb(resolve_way_coordinates(coordinates), tags)
 }
 
+/// Encode an ordinary way directly from its resolved per-ref coordinate slots.
+///
+/// This has the same missing-coordinate removal and adjacent-equal
+/// deduplication semantics as [`resolve_way_coordinates`], but writes the
+/// filtered sequence directly into the final WKB allocation. In particular,
+/// no intermediate `Vec<CoordinateE7>` is allocated. The input is scanned
+/// twice so the WKB header, polygon decision, winding, bounds, and allocation
+/// size are all known before coordinate bytes are written.
+pub fn encode_way_wkb_from_resolved_refs<'a, T>(
+    coordinates: &[Option<CoordinateE7>],
+    tags: T,
+) -> Option<EncodedWayGeometry>
+where
+    T: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let summary = summarize_resolved_way_refs(coordinates);
+    if summary.point_count <= 1 {
+        return None;
+    }
+
+    let is_polygon =
+        summary.point_count > 3 && summary.first == summary.last && tags_are_polygonal(tags);
+    let geometry_type = if is_polygon {
+        WayGeometryType::Polygon
+    } else {
+        WayGeometryType::LineString
+    };
+    let mut wkb = Vec::with_capacity(match geometry_type {
+        WayGeometryType::LineString => 9 + 16 * summary.point_count,
+        WayGeometryType::Polygon => 13 + 16 * summary.point_count,
+    });
+    match geometry_type {
+        WayGeometryType::LineString => write_header(&mut wkb, 2),
+        WayGeometryType::Polygon => {
+            write_header(&mut wkb, 3);
+            // Initial OSM way polygons have one exterior ring and no holes.
+            wkb.extend_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    write_count(&mut wkb, summary.point_count);
+
+    if is_polygon && summary.signed_twice_area < 0 {
+        for_each_resolved_coordinate(coordinates.iter().rev().copied(), |point| {
+            write_coordinate(&mut wkb, point);
+        });
+    } else {
+        for_each_resolved_coordinate(coordinates.iter().copied(), |point| {
+            write_coordinate(&mut wkb, point);
+        });
+    }
+
+    Some(EncodedWayGeometry {
+        geometry_type,
+        point_count: summary.point_count,
+        bounds: summary.bounds,
+        wkb,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ResolvedWaySummary {
+    point_count: usize,
+    first: Option<CoordinateE7>,
+    last: Option<CoordinateE7>,
+    signed_twice_area: i128,
+    bounds: Option<Bounds>,
+}
+
+fn summarize_resolved_way_refs(coordinates: &[Option<CoordinateE7>]) -> ResolvedWaySummary {
+    let mut summary = ResolvedWaySummary::default();
+    for_each_resolved_coordinate(coordinates.iter().copied(), |point| {
+        if let Some(previous) = summary.last {
+            summary.signed_twice_area += coordinate_cross_product(previous, point);
+        } else {
+            summary.first = Some(point);
+        }
+        if let Some(bounds) = summary.bounds.as_mut() {
+            bounds.add(point.longitude(), point.latitude());
+        } else {
+            summary.bounds = Some(Bounds::point(point.longitude(), point.latitude()));
+        }
+        summary.last = Some(point);
+        summary.point_count += 1;
+    });
+    if let (Some(last), Some(first)) = (summary.last, summary.first) {
+        summary.signed_twice_area += coordinate_cross_product(last, first);
+    }
+    summary
+}
+
+fn for_each_resolved_coordinate<I, F>(coordinates: I, mut consume: F)
+where
+    I: IntoIterator<Item = Option<CoordinateE7>>,
+    F: FnMut(CoordinateE7),
+{
+    let mut previous = None;
+    for coordinate in coordinates.into_iter().flatten() {
+        if previous == Some(coordinate) {
+            continue;
+        }
+        previous = Some(coordinate);
+        consume(coordinate);
+    }
+}
+
+fn coordinate_cross_product(left: CoordinateE7, right: CoordinateE7) -> i128 {
+    i128::from(left.lon) * i128::from(right.lat) - i128::from(right.lon) * i128::from(left.lat)
+}
+
 /// Apply Overture's way-ref join semantics without encoding geometry.
 ///
 /// Unresolved coordinates are discarded and adjacent equal coordinates are
@@ -298,10 +407,7 @@ fn force_counter_clockwise(points: &mut [CoordinateE7]) {
     let signed_twice_area: i128 = points
         .iter()
         .zip(points.iter().cycle().skip(1))
-        .map(|(point, next)| {
-            i128::from(point.lon) * i128::from(next.lat)
-                - i128::from(next.lon) * i128::from(point.lat)
-        })
+        .map(|(&point, &next)| coordinate_cross_product(point, next))
         .sum();
     if signed_twice_area < 0 {
         points.reverse();
@@ -609,6 +715,122 @@ mod tests {
         let b = coordinate(1.0, 0.0);
         let geometry = encode_way_wkb([a, b, a], []).unwrap();
         assert_eq!(geometry.point_count, 3);
+    }
+
+    #[test]
+    fn resolved_ref_encoder_is_byte_identical_to_the_vec_path() {
+        let a = coordinate(0.0, 0.0);
+        let b = coordinate(1.0, 0.0);
+        let c = coordinate(1.0, 1.0);
+        let d = coordinate(0.0, 1.0);
+        let e = coordinate(2.0, 0.0);
+
+        let cases = [
+            ("empty", vec![], vec![]),
+            ("only missing refs", vec![None, None], vec![]),
+            (
+                "one point after filtering and dedup",
+                vec![None, Some(a), None, Some(a), Some(a)],
+                vec![],
+            ),
+            (
+                "missing refs and adjacent repeats",
+                vec![Some(a), None, Some(a), Some(b), Some(b), None, Some(a)],
+                vec![],
+            ),
+            (
+                "nonadjacent repeats",
+                vec![Some(a), Some(b), Some(a), Some(c), Some(a)],
+                vec![],
+            ),
+            (
+                "open area-tagged line",
+                vec![Some(a), Some(b), Some(c), Some(d)],
+                vec![("building", "yes")],
+            ),
+            (
+                "counter-clockwise polygon",
+                vec![Some(a), Some(b), Some(c), Some(d), Some(a)],
+                vec![("building", "yes")],
+            ),
+            (
+                "clockwise polygon with gaps and repeats",
+                vec![
+                    Some(a),
+                    Some(d),
+                    None,
+                    Some(d),
+                    Some(c),
+                    Some(b),
+                    Some(a),
+                    Some(a),
+                ],
+                vec![("building", "yes")],
+            ),
+            (
+                "degenerate closed polygon",
+                vec![Some(a), Some(b), Some(e), Some(b), Some(a)],
+                vec![("building", "yes")],
+            ),
+            (
+                "closed non-area line",
+                vec![Some(a), Some(b), Some(c), Some(d), Some(a)],
+                vec![("highway", "residential")],
+            ),
+            (
+                "area no override",
+                vec![Some(a), Some(b), Some(c), Some(d), Some(a)],
+                vec![("building", "yes"), ("area", "no")],
+            ),
+        ];
+
+        for (label, resolved_refs, tags) in cases {
+            let expected = encode_resolved_way_wkb(
+                resolve_way_coordinates(resolved_refs.iter().copied()),
+                tags.iter().copied(),
+            );
+            let actual = encode_way_wkb_from_resolved_refs(&resolved_refs, tags.iter().copied());
+            assert_eq!(actual, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn resolved_ref_encoder_parity_is_exhaustive_for_short_sequences() {
+        let a = coordinate(0.0, 0.0);
+        let b = coordinate(1.0, 0.0);
+        let c = coordinate(0.0, 1.0);
+        let alphabet = [None, Some(a), Some(b), Some(c)];
+
+        // Every sequence through length six covers gaps, runs of adjacent
+        // duplicates, nonadjacent repeats, open lines, closed rings, and both
+        // winding directions. Exercise both polygonal and non-polygonal tags.
+        for length in 0..=6 {
+            let sequence_count = alphabet.len().pow(length as u32);
+            for encoded_sequence in 0..sequence_count {
+                let mut value = encoded_sequence;
+                let mut resolved_refs = Vec::with_capacity(length);
+                for _ in 0..length {
+                    resolved_refs.push(alphabet[value % alphabet.len()]);
+                    value /= alphabet.len();
+                }
+                for tags in [
+                    &[][..],
+                    &[("building", "yes")][..],
+                    &[("building", "yes"), ("area", "no")][..],
+                ] {
+                    let expected = encode_resolved_way_wkb(
+                        resolve_way_coordinates(resolved_refs.iter().copied()),
+                        tags.iter().copied(),
+                    );
+                    let actual =
+                        encode_way_wkb_from_resolved_refs(&resolved_refs, tags.iter().copied());
+                    assert_eq!(
+                        actual, expected,
+                        "length {length}, encoded sequence {encoded_sequence}, tags {tags:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

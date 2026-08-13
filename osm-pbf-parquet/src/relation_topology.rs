@@ -68,6 +68,19 @@ pub struct RelationWayMemberRef<'a> {
     pub role: Option<&'a str>,
 }
 
+/// One already-filtered relation-way lookup result with owned coordinates.
+///
+/// Values passed to [`assemble_prefiltered_relation_rings`] must be in source
+/// member order, must exclude `subarea`, and must contain each way ID at most
+/// once. `None` represents a missing way or null relation-way geometry. This
+/// form lets the production pipeline transfer decoded store values directly
+/// into ring assembly without another lookup, sort, deduplication, or copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedRelationWayLine {
+    pub way_id: i64,
+    pub coordinates: Option<Vec<CoordinateE7>>,
+}
+
 /// One ring produced by the reference-compatible greedy stitch/cycle split.
 ///
 /// The first and last coordinates are equal and there are at least four
@@ -205,6 +218,56 @@ where
         lines.push(points.to_vec());
     }
 
+    Ok(assemble_owned_relation_lines(relation_id, lines, stats))
+}
+
+/// Assemble rings from owned relation-way lines that are already selected.
+///
+/// The caller owns the selection contract: entries are in original member
+/// order, exact-role `subarea` entries have been removed, and duplicate way IDs
+/// have been collapsed to their first eligible occurrence. Missing and null
+/// way geometries remain explicit as `coordinates: None` so assembly statistics
+/// and null/error behavior match [`assemble_relation_rings`].
+///
+/// Unlike the general API, this path consumes decoded coordinates directly.
+/// It performs no member sort, deduplication, ID lookup, or coordinate clone.
+pub fn assemble_prefiltered_relation_rings(
+    relation_id: i64,
+    lines: Vec<OwnedRelationWayLine>,
+) -> Result<RelationRingAssembly, RelationTopologyError> {
+    let mut stats = RelationRingAssemblyStats {
+        direct_way_member_occurrences: lines.len(),
+        ..RelationRingAssemblyStats::default()
+    };
+    let mut owned_lines = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some(coordinates) = line.coordinates else {
+            stats.missing_way_geometries += 1;
+            continue;
+        };
+        if coordinates.len() < 2 {
+            return Err(RelationTopologyError::WayLineTooShort {
+                relation_id,
+                way_id: line.way_id,
+                point_count: coordinates.len(),
+            });
+        }
+        stats.input_lines += 1;
+        owned_lines.push(coordinates);
+    }
+
+    Ok(assemble_owned_relation_lines(
+        relation_id,
+        owned_lines,
+        stats,
+    ))
+}
+
+fn assemble_owned_relation_lines(
+    relation_id: i64,
+    lines: Vec<Vec<CoordinateE7>>,
+    mut stats: RelationRingAssemblyStats,
+) -> RelationRingAssembly {
     let mut merged_lines = Vec::new();
     let mut open_lines = Vec::new();
     for line in lines {
@@ -273,11 +336,11 @@ where
         if current_line.len() > 3 && current_line.first() == current_line.last() {
             merged_lines.push(current_line);
         } else {
-            return Ok(RelationRingAssembly {
+            return RelationRingAssembly {
                 relation_id,
                 outcome: RelationRingOutcome::Null(NullRelationGeometryReason::UnclosedLinework),
                 stats,
-            });
+            };
         }
     }
 
@@ -304,11 +367,11 @@ where
     } else {
         RelationRingOutcome::Rings(rings)
     };
-    Ok(RelationRingAssembly {
+    RelationRingAssembly {
         relation_id,
         outcome,
         stats,
-    })
+    }
 }
 
 /// Register both ends of an open line so the stitch can find it by endpoint.
@@ -532,6 +595,93 @@ mod tests {
             RelationRingOutcome::Rings(rings) => rings,
             RelationRingOutcome::Null(reason) => panic!("expected rings, got {reason:?}"),
         }
+    }
+
+    fn assert_prefiltered_parity(relation_id: i64, lines: Vec<(i64, Option<Vec<CoordinateE7>>)>) {
+        let members: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(position, (way_id, _))| member(*way_id, position, Some("outer")))
+            .collect();
+        let general = assemble_relation_rings(relation_id, members, |way_id| {
+            lines
+                .iter()
+                .find(|(candidate, _)| *candidate == way_id)
+                .and_then(|(_, coordinates)| coordinates.as_deref())
+        });
+        let prefiltered = assemble_prefiltered_relation_rings(
+            relation_id,
+            lines
+                .into_iter()
+                .map(|(way_id, coordinates)| OwnedRelationWayLine {
+                    way_id,
+                    coordinates,
+                })
+                .collect(),
+        );
+
+        assert_eq!(prefiltered, general);
+    }
+
+    #[test]
+    fn owned_prefiltered_closed_line_matches_general_assembly() {
+        let square = vec![c(0, 0), c(10, 0), c(10, 10), c(0, 0)];
+        assert_prefiltered_parity(200, vec![(1, Some(square))]);
+    }
+
+    #[test]
+    fn owned_prefiltered_stitch_and_reverse_matches_general_assembly() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(10, 10);
+        let d = c(0, 10);
+        assert_prefiltered_parity(
+            201,
+            vec![
+                (10, Some(vec![a, b])),
+                (11, Some(vec![c0, b])),
+                (12, Some(vec![c0, d])),
+                (13, Some(vec![d, a])),
+            ],
+        );
+    }
+
+    #[test]
+    fn owned_prefiltered_missing_line_matches_general_assembly() {
+        let square = vec![c(0, 0), c(10, 0), c(10, 10), c(0, 0)];
+        assert_prefiltered_parity(202, vec![(1, Some(square)), (2, None)]);
+    }
+
+    #[test]
+    fn owned_prefiltered_dangling_line_matches_general_assembly() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(20, 0);
+        let square = vec![c(0, 10), c(10, 10), c(10, 20), c(0, 10)];
+        assert_prefiltered_parity(
+            203,
+            vec![
+                (1, Some(square)),
+                (2, Some(vec![a, b])),
+                (3, Some(vec![b, c0])),
+            ],
+        );
+    }
+
+    #[test]
+    fn owned_prefiltered_cycle_split_matches_general_assembly() {
+        let a = c(0, 0);
+        let b = c(10, 0);
+        let c0 = c(5, 10);
+        let d = c(-10, 0);
+        let e = c(-5, 10);
+        let figure_eight = vec![a, b, c0, a, d, e, a];
+        assert_prefiltered_parity(204, vec![(1, Some(figure_eight))]);
+    }
+
+    #[test]
+    fn owned_prefiltered_short_line_error_matches_general_assembly() {
+        assert_prefiltered_parity(205, vec![(9, Some(vec![c(0, 0)]))]);
     }
 
     #[test]
