@@ -1557,12 +1557,15 @@ Combined with the earlier `par+pf` result -- fewest faults of any config, 2.2x
 slower than the best -- fault count is now demonstrated twice to be the wrong
 objective. Tune on time.
 
-**The node-phase gain is mostly the writer, and will not transfer to planet.**
-Sequential node phase fell 172.6s -> 106.2s (-38.5%) with per-way encode
-inactive, so that is the writer pipeline plus the shard fsync removal. Poland
-runs Complete, where all 340.5M nodes are written; the planet runs
-`overture-base`, where nearly every node is filtered and the writer is idle.
-Only the fsync removal transfers.
+**The node-phase gain is mostly the writer; the original planet-transfer
+conclusion became obsolete.** Sequential node phase fell 172.6s -> 106.2s
+(-38.5%) with per-way encode inactive, so that is the writer pipeline plus the
+shard fsync removal. This benchmark was recorded while the planned planet run
+still used `overture-base`, where nearly every node would have been filtered
+and the writer would have been idle. The production consolidation later
+removed that profile. The closure run below emits all 10.779B planet nodes and
+spends 52.2 seconds of its node phase waiting for node encodes, so the premise
+behind the old transfer conclusion no longer applies.
 
 **Parallel resolve should default on.** Uncapped, with the index resident and
 287,968 faults, the way phase is still 92.6s against 244.5s sequential. That is
@@ -1645,3 +1648,88 @@ scheduler for another. No measurement justifies that change. The production
 consolidation instead reuses one explicitly sized Rayon pool for both sequential
 geometry phases, reports its width separately in telemetry, and keeps the
 Tokio blocking pool bounded at the same configured width.
+
+## Production-complete topology closure (2026-08-13)
+
+Revision `6f2cf5e` was exercised first on the Poland bbox and then on the full
+2026-08-03 planet. Both runs used the now-single production surface: complete
+inline node, way, and relation rows, node-only width-four Parquet column
+encoding, the parallel way implementation, mmap-rank, and relation topology.
+Both used 12 workers, decode width eight, zstd level three, 64 MiB record
+batches, and 500 MiB target files.
+
+The capped Poland closure ran with `MemoryMax=6G`, swap disabled, and the same
+local input used by the earlier experiments. It completed in 207.15 seconds
+internally (207.51 seconds externally), with a 4,934,008 KiB process peak RSS,
+zero swaps, and a 6 GiB cgroup peak including mmap/page cache. The complete
+phase split was 17.04 seconds of dependency prescan, 57.86 seconds for nodes,
+88.20 seconds for ways, and 44.05 seconds for relations. It emitted all
+340,508,438 nodes, 44,495,932 ways, and 542,661 relations. Of 349,615 selected
+topology roots, 348,435 produced geometry; the other 1,180 reconcile exactly to
+1,127 unclosed-linework and 53 no-closed-ring outcomes. The 9,873 missing
+required ways are outside this bbox extract and remain explicit in telemetry.
+All 35 files carry GeoParquet metadata, relation IDs are unique, and the
+node-plus-way byte hash remains
+`af6327df0c893800d6f9afcd1cae7f843d0e3fbf9ac0dcc6a103000b33482634`.
+
+The planet canary read the 94,197,298,196-byte PBF from local SSD, wrote to a
+separate HDD, and ran under `MemoryMax=48G` with swap disabled. It completed
+successfully in 9,233.15 seconds (2:33:53):
+
+| phase | wall | input rows | emitted rows |
+|---|---:|---:|---:|
+| relation dependency prescan | 0:23 | 9,023,168 selected roots | -- |
+| node index and write | 23:51 | 10,779,418,287 | 10,779,418,287 |
+| way lookup and write | 59:55 | 1,208,776,747 | 1,208,776,747 |
+| relation topology and write | 1:09:44 | 14,609,866 | 14,609,866 |
+
+`/usr/bin/time` reported 16,202.60 user seconds, 2,400.98 system seconds,
+201% average CPU, 32,564,888 KiB maximum process RSS, and no swap. The observed
+cgroup peak was 39,973,892,096 bytes (37.23 GiB), comfortably below the 48 GiB
+cap, with no cgroup OOM/high/max events. The mmap-rank node index was 82.07 GiB;
+the disk-backed relation-way store retained all 38,416,025 required ways in
+12.07 GiB. Both temporary stores removed their run directories on success.
+
+The way phase resolved 12,845,276,209 refs with no missing nodes and captured
+every required relation-member way. Its 59:55 result is roughly 4.1x faster
+than the old serial-way planet projection. Writer wait was not the remaining
+bottleneck: the node, way, and relation ordered drivers waited 52.2, 14.0, and
+0.34 seconds respectively for encodes.
+
+All 14,609,866 relation IDs were scanned and are distinct. The 9,023,168
+selected roots produced 9,015,650 non-null geometries. Their 7,518 nulls
+reconcile to 3,384 unclosed-linework outcomes, 4,103 no-closed-ring outcomes,
+and 31 cases where assembled rings reached i-overlay but yielded no geometry.
+The other 5,586,698 null geometries are the deliberately raw, unselected
+relations. No selected relation was missing a member-way geometry. The slowest
+root, relation 6,535,292 (Tongass National Forest), took 23.47 seconds but is a
+legitimate outlier: 27,528 member ways become an 18,344-polygon, 1,913,905-point,
+30.9 MB WKB multipolygon.
+
+The final 511.44 GiB (549.15 GB) dataset contains 1,023 Parquet files: 549 node
+files with 10,779,418,287 rows, 423 way files with 1,208,776,747 rows, and 51 relation
+files with 14,609,866 rows. Every file has GeoParquet metadata. A full scan of
+the relation geometry column reproduced exactly 9,015,650 non-null and
+5,594,216 null rows. The run logs and phase JSON remain under
+`/mnt/scratch/osm-planet-canary-20260813-6f2cf5e`; the validated output remains
+under `/mnt/12tb-wd/osm-planet-canary-20260813-6f2cf5e-output`.
+
+This closes the node-only writer choice, the parallel-way default, the bounded
+relation stream, and the executor decision. Scheduler unification is not the
+next useful geometry project: the measured Rayon work benefits from parallel
+fork/join, while the Tokio writer queues are already short and bounded.
+
+The next production-surface change should make relation topology unconditional
+and remove the raw-only relation branch and `--relation-topology` decision. The
+only reason to retain that semantic fork was uncertainty about full-planet
+feasibility; this run removes it. Keep sparse versus mmap-rank and the resource
+and file-shaping controls because they represent real workload or deployment
+differences, not alternate dataset semantics.
+
+After that collapse, instrument the now-dominant relation phase before changing
+its algorithm: report lookup/decode, ring-assembly, overlay/WKB, and
+phase-scoped CPU/fault/I/O time, and add an explicit overlay-empty null counter
+for the 31 cases above. Those measurements can decide between a larger or
+depth-two bounded topology chunk, relation-store lookup work, and overlay
+changes. A direct object-store canary is the remaining deployment validation,
+but it should follow rather than drive the local geometry algorithm.
