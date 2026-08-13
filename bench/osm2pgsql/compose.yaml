@@ -1,0 +1,73 @@
+services:
+  postgis:
+    image: ${POSTGIS_IMAGE:-postgis/postgis:17-3.5@sha256:0a23a2b5e4fbd9b4c6980d20ee80dd6b63dec52669379c75a506db58a4116708}
+    environment:
+      POSTGRES_DB: osm
+      POSTGRES_USER: osm
+      POSTGRES_PASSWORD: osmbench
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --data-checksums
+    volumes:
+      - type: bind
+        source: ${OSM2PGSQL_PGDATA}
+        target: /var/lib/postgresql/data
+    cpuset: ${OSM2PGSQL_CPUSET:-0-11}
+    mem_limit: 12g
+    memswap_limit: 12g
+    shm_size: 2g
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - work_mem=50MB
+      - -c
+      - maintenance_work_mem=4GB
+      - -c
+      - autovacuum_work_mem=1GB
+      - -c
+      - wal_level=minimal
+      - -c
+      - max_wal_senders=0
+      - -c
+      - checkpoint_timeout=60min
+      - -c
+      - max_wal_size=10GB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.0
+      - -c
+      - jit=off
+      - -c
+      - autovacuum=off
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U osm -d osm]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    stop_grace_period: 2m
+
+  osm2pgsql:
+    image: ${OSM2PGSQL_IMAGE:-iboates/osm2pgsql:2.3.1@sha256:25ad3e2c316f4c582f188c88d50bdae4b7d67671ade99c9a7539d2c2a2c0a670}
+    entrypoint: [/bin/sh, /bench/container-import.sh]
+    environment:
+      PGPASSWORD: osmbench
+    volumes:
+      - type: bind
+        source: ${OSM2PGSQL_INPUT}
+        target: /data/input.osm.pbf
+        read_only: true
+      - type: bind
+        source: ${OSM2PGSQL_BENCH_DIR}
+        target: /bench
+        read_only: true
+      - type: bind
+        source: ${OSM2PGSQL_WORK_DIR}
+        target: /work
+    working_dir: /work
+    cpuset: ${OSM2PGSQL_CPUSET:-0-11}
+    mem_limit: 36g
+    memswap_limit: 36g
+    depends_on:
+      postgis:
+        condition: service_healthy

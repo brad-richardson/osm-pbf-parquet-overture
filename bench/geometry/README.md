@@ -2127,3 +2127,41 @@ those internal counters are not the same metric as OS max RSS. Both runs read
 the PBF twice and averaged only about 1.3-1.4 CPU cores. Full raw records,
 including the Maine validation run, remain in
 `/tmp/osmium-poland-geometry-baseline-20260813`.
+
+### Same-input osm2pgsql/PostGIS baseline
+
+A Docker-only Flex import used pinned osm2pgsql 2.3.1, PostgreSQL 17.5, and
+PostGIS 3.5.2 images on the same warm Poland PBF and shared 12-CPU set. It
+published the same 385,547,031 source-object rows as Rust into three durable
+tables containing automatic OSM id, JSONB tags, and nullable EPSG:4326
+geometry. Spatial indexes and clustering were disabled, so this is geometry
+construction plus durable heap/WAL ingestion, not a query-ready database.
+
+| product/run | rows | wall | CPU | peak memory | retained product/work |
+|---|---:|---:|---:|---:|---:|
+| Rust complete GeoParquet | 385,547,031 | **164.31s** | **434.27s** | 6.21 GiB max RSS | 17.991 GB output + 5.006 GB scratch |
+| osm2pgsql non-slim one-shot | 385,547,031 | 819.42s | 1,229.36s | **4.43 GiB combined working set** | 43.331 GB database / 50.40 GiB work tree |
+
+The one-shot PostGIS load took 4.99 times the Rust wall and 2.83 times its CPU.
+Its forced post-import checkpoint added 4.09 seconds. The 50.40 GiB tree
+included a 10 GiB recycled WAL window; 34.51 GB of WAL was generated during
+the load. Memory metrics are not identical: Rust reports process max RSS,
+whereas osm2pgsql reports the simultaneous database-plus-importer cgroup
+working set. Its peak anonymous-plus-shared memory was 4.02 GiB and total
+cgroup memory including page cache was 15.30 GiB.
+
+An updateable `--slim` probe was stopped after 64m01s. The input stage itself
+had finished at 61m29s: nodes took 10m03s, ways 45m47s, and relations 5m39s;
+update-index construction had only just begun. A dense 112.56 GB flat-node
+file and retained middle pushed allocated work to 167.87 GiB before the stop.
+This is a feasibility rejection, not a completed benchmark. It shows that
+updateability is not a cheap switch for this globally-ID'd bbox extract and is
+not a useful target-audience comparison to the complete Rust rebuild.
+
+Exact image digests, configuration, geometry diagnostics, table/WAL sizes,
+and the stopped slim probe are documented in
+[`bench/osm2pgsql/RESULTS.md`](../osm2pgsql/RESULTS.md). The schemas and
+geometry engines differ: the PostGIS table omits raw metadata, refs, members,
+bbox, Parquet compression, and partitioning, while libosmium uses different
+missing-member, ring, and validity/repair semantics. Treat this as a product-
+architecture baseline, not a geometry correctness oracle.
