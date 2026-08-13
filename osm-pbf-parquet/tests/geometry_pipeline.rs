@@ -309,7 +309,9 @@ fn relation_topology_emits_valid_and_null_inline_rows() {
     assert!(telemetry.contains("\"cpu_worker_threads\": 1"));
     assert!(telemetry.contains("\"tokio_runtime_threads\": 1"));
     assert!(telemetry.contains("\"tokio_io_blocking_threads\": 2"));
-    assert!(telemetry.contains("\"topology_chunk_rows\": 1024"));
+    assert!(telemetry.contains("\"topology_window_rows\": 1024"));
+    assert!(telemetry.contains("\"scheduled_jobs\": 2"));
+    assert!(telemetry.contains("\"peak_pending_rows\": 3"));
 
     let parallel_output = output_dir("geometry-relation-topology-parallel-output");
     let parallel_scratch = output_dir("geometry-relation-topology-parallel-scratch");

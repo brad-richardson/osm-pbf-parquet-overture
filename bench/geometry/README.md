@@ -1980,3 +1980,150 @@ GiB scratch limits are ceilings, not preallocations. Local object-store writes
 stage only the active object before rename rather than duplicating the whole
 output tree. The unique node/relation run children are removed after successful
 telemetry unless their respective keep flags are set.
+
+## Partition-aware Arrow, measured Parquet balance, and sliding topology
+
+The next four optimizations were implemented together on 2026-08-13, while
+retaining the strict 12-worker CPU contract:
+
+1. `OSMArrowBuilder::for_partition` no longer appends values that are
+   structurally impossible in a Hive partition. Node batches synthesize empty
+   `nds` and `members`; way batches synthesize null `lat`/`lon` and empty
+   `members`; relation batches synthesize null `lat`/`lon` and empty `nds`.
+   Tests compare every Arrow `ArrayData`, schema metadata, reuse across
+   multiple `finish` calls, and exact Parquet bytes against the generic
+   builder.
+2. The Parquet writer now reports encode CPU, close CPU, peak encoder memory,
+   and peak encoded-size estimate for each of the 14 top-level fields. Node
+   batches still use only four jobs, but fields are sorted by the preceding
+   batch's measured CPU cost and greedily packed into the lightest bundle.
+   This removes the fixed round-robin tail without increasing the worker
+   budget or task count. A stable first-batch seed is replaced by measurements
+   after every encode.
+3. Decode and Parquet admission were measured as one shared-Rayon-pool
+   configuration problem rather than as independent thread pools. Production
+   remains decode width eight and node Parquet width four; neither a second
+   scheduler nor hidden workers were added.
+4. Relation topology now uses a bounded 1,024-row sliding reorder window.
+   Each selected root is admitted individually; completion behind an early
+   straggler continues, while emission remains strictly source/ID ordered.
+   Raw relation rows occupy their exact ordinal in the same queue. Width one
+   runs inline, worker panics become ordinary pipeline errors, and every live
+   result is drained before mmap cleanup on an error path.
+
+The first per-field Poland profile made the imbalance concrete. Node encode
+worker CPU was led by `geometry` (27.56s), `lat` (15.28s), `lon` (15.05s),
+`user` (8.09s), and `tags` (8.06s). Way encode was led by `geometry` (34.62s),
+`nds` (13.11s), `tags` (11.29s), and `bbox` (7.14s). These are overlapping
+worker-CPU sums, not exclusive wall phases. Per-field timers run only once per
+batch/field, not in the row append loop.
+
+On Maine, the measured-cost four-bundle encoder produced byte-identical node,
+way, and relation files and reduced two warm internal totals to 12.195s and
+12.184s (12.190s mean), versus 12.474s for the immediately preceding sliding-
+relation build (-2.3%). The node encode span fell from 2.196s to a 2.118s mean.
+The sliding relation scheduler itself improved the relation phase from a
+2.785s fixed-1,024-barrier mean to 2.519s (-9.5%), oldest-result wait from
+2.374s to 2.047s (-13.8%), and total wall by 1.8%. Its peak pending count was
+exactly 1,024 and repeated outputs were physically byte-identical.
+
+### Poland decode/column-width matrix
+
+The full matrix used the exact Poland input, mmap-rank, 12 total CPU workers,
+64 MiB batches, zstd 3, and one output tree at a time. Values below are external
+wall seconds. The host showed material writeback and mmap-fault service
+variance across sequential 18 GB output trees; the raw factorial is retained
+as a diagnostic rather than treated as a precision ranking.
+
+| node Parquet jobs | decode 4 | decode 8 | decode 12 |
+|---:|---:|---:|---:|
+| 2 | 191.71s | 172.19s | 184.37s |
+| 4 | 217.50s | **164.31s** | 171.51s |
+| 6 | 205.90s | 163.50s | 170.26s |
+
+The mechanism is clearer than the noisy totals. At decode eight, width two
+left 7.55s of node-writer backpressure and took 50.51s in node encode; width
+four left 0.24s and took 32.89s. A paired width-six repeat took 171.02s after
+its 163.50s sample, submitted 8,387 Parquet jobs instead of 5,717, and used
+about six more node-phase CPU-seconds in the direct pair. It therefore showed
+no repeatable production gain over width four. At width four, a synced decode-
+12 repeat took 171.51s and 444.56 CPU-seconds versus decode eight's 164.31s and
+434.27 CPU-seconds, despite fewer way mmap faults. Decode eight remains the
+measured admission point.
+
+One further width-four/decode-eight repeat encountered a whole-host slowdown:
+197.67s external, 459.29 CPU-seconds, with node and way phase CPU both elevated.
+It is preserved in the raw records rather than silently averaged into a config
+claim. This is why the chosen sample is described as the clean representative,
+not a low-variance population estimate.
+
+Against the previous clean strict-budget sample, that representative comparison
+is:
+
+| measurement | previous | current clean representative | change |
+|---|---:|---:|---:|
+| external wall | 176.99s | **164.31s** | -7.2% |
+| process CPU | 438.84s | **434.27s** | -1.0% |
+| max RSS | 6.50 GiB | **6.21 GiB** | -4.4% |
+| internal total | 176.607s | **163.922s** | -7.2% |
+| node phase | 57.391s | **49.195s** | -14.3% |
+| relation phase | 31.846s | **25.687s** | -19.3% |
+| node writer encode span | 41.059s | **32.894s** | -19.9% |
+
+The current run emitted the known 385,547,031 rows into 35 files totaling
+17,990,628,111 bytes. Every zstd-3 matrix cell had the same file paths and byte
+sizes; the Maine A/B additionally checked every file SHA-256. Compact matrix
+JSON, `time -v` records, logs, and manifests are retained under
+`/tmp/geometry-pol-dw-matrix-20260813`; all large output trees were deleted.
+
+Zstd level one was also tested on the winning admission configuration. It cut
+CPU from 434.27s to 393.28s (-9.4%) and way-writer backpressure from 39.53s to
+11.69s, but output grew from 17,990,628,111 to 19,158,202,133 bytes (+6.5%),
+way mmap faults rose from 364,314 to 429,046, and external wall regressed from
+164.31s to 184.11s. On this mmap-rank/storage shape, zstd 3 remains the better
+end-to-end default.
+
+The field profile also sharpens the next local experiment. Way `geometry` is a
+single 34.6-CPU-second, roughly 205 MiB encoder and therefore cannot benefit
+from top-level field repacking. The most promising bounded test is a second way
+field lane paired with a 32 MiB batch, measuring whether halving the geometry
+working set avoids the page-fault regression seen in earlier indiscriminate
+widening. A geometry-only zstd-1 column override is another narrower test: it
+may retain most of the codec CPU reduction without making every column larger.
+Relation overlay/WKB remains the dominant relation algorithm cost. The direct
+S3 canary is still deliberately outstanding.
+
+### Same-input Osmium geometry baseline
+
+Osmium 1.16.0 was run against the same 3,466,217,929-byte Poland PBF as an
+independent C++ geometry reference. The core command was:
+
+```bash
+TMPDIR=/tmp/osmium-poland-geometry-baseline-20260813/scratch \
+LC_ALL=C osmium export --verbose --no-progress \
+  --output-format=pg --add-unique-id=type_id --index-type=flex_mem \
+  bench/data/poland-bbox.osm.pbf | wc -l
+```
+
+The second Poland run added `--keep-untagged`. `time -v` wrapped `osmium`; the
+shell used `pipefail`, and every status was zero.
+
+| product/run | streamed rows | wall | CPU | max RSS | local scratch |
+|---|---:|---:|---:|---:|---:|
+| Rust complete Parquet, current clean sample | 385,547,031 | **164.31s** | 434.27s | **6.21 GiB** | 5.006 GB |
+| Osmium tagged export | 91,346,946 | 200.02s | **287.74s** | 8.36 GiB | 0 |
+| Osmium `--keep-untagged` | 417,027,685 | 258.74s | 343.14s | 8.38 GiB | 0 |
+
+This is intentionally not labeled output parity. Osmium streamed PostgreSQL
+text containing hex WKB and JSON tags into `wc`; it paid geometry and text
+serialization/pipe transfer but no Parquet, zstd, durable output, or final
+file size. Its default configuration can emit an eligible closed way as both a
+line and an area. `--keep-untagged` retains valid node/way features but still
+does not publish ordinary relations. Invalid geometries are omitted by default:
+the tagged and keep-untagged runs reported 7,507 and 7,849 errors respectively.
+Osmium's `flex_mem` index kept scratch empty, reported about 5,195 MBytes for
+node locations, and reported internal peak memory of 13,911/13,975 MBytes;
+those internal counters are not the same metric as OS max RSS. Both runs read
+the PBF twice and averaged only about 1.3-1.4 CPU cores. Full raw records,
+including the Maine validation run, remain in
+`/tmp/osmium-poland-geometry-baseline-20260813`.

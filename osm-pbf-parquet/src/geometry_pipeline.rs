@@ -6,15 +6,20 @@
 //! raw relation row follows in a bounded same-stream suffix. A relation
 //! prescan first range-reads that suffix for only the direct member-way
 //! dependency set, keeps required linework in local scratch during the forward
-//! way phase, then assembles selected `type=boundary|multipolygon` rows in fixed
-//! chunks with the pure-Rust `i_overlay` backend. That backend is deterministic
-//! and agrees with Sedona to within the published E7 precision, but is not
-//! byte-identical to JTS.
+//! way phase, then assembles selected `type=boundary|multipolygon` rows through
+//! a bounded sliding reorder window with the pure-Rust `i_overlay` backend.
+//! That backend is deterministic and agrees with Sedona to within the
+//! published E7 precision, but is not byte-identical to JTS.
 
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
+use futures::channel::oneshot;
 use futures_util::StreamExt;
 use log::info;
 use object_store::ObjectStore;
@@ -25,7 +30,7 @@ use rayon::prelude::*;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 use url::Url;
 
-use crate::cpu_executor::{CpuExecutor, CpuTaskClass};
+use crate::cpu_executor::{CpuExecutor, CpuExecutorError, CpuTaskClass};
 use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geo_wkb::ParsedGeometry;
 use crate::geometry::{
@@ -60,9 +65,10 @@ use crate::relation_way_store::{
 const BYTES_IN_MB: usize = 1024 * 1024;
 const INITIAL_RELATION_TAIL_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
 const BYTES_IN_GIB: u64 = 1024 * 1024 * 1024;
-/// Caps owned roots and WKB retained between parallel relation topology and
-/// the sequential writer.
-const RELATION_TOPOLOGY_CHUNK_ROWS: usize = 1024;
+/// Caps relation rows whose topology may be running or complete ahead of the
+/// strict-ID-order writer. Unlike the old fixed chunks, this is a sliding
+/// reorder window: completing the oldest row immediately admits one more.
+const RELATION_TOPOLOGY_WINDOW_ROWS: usize = 1024;
 /// More lanes did not improve the measured node encode because the heaviest
 /// field dominates. Keep the encoder working set bounded even on large hosts.
 const NODE_COLUMN_ENCODE_THREADS: usize = 4;
@@ -350,13 +356,20 @@ pub struct GeometryRunStats {
     pub relation_overlay_wkb_worker_micros: u64,
     /// Ring assemblies for which topology produced an empty geometry.
     pub relation_overlay_empty: u64,
-    /// Wall time spent building bounded relation chunks on the Rayon pool.
+    /// Wall time for which the ordered coordinator awaited the oldest
+    /// scheduled topology result. Retained under its original field name for
+    /// telemetry compatibility; relation work itself is a sliding window, not
+    /// fixed chunks.
     pub relation_chunk_build_wall_micros: u64,
     /// Ordered relation-row conversion, Arrow append, and writer-cycle wall.
     pub relation_ordered_write_micros: u64,
     /// Ordered relation validation and owned-row snapshot wall, excluding
-    /// chunk build/write waits.
+    /// topology-result and writer waits.
     pub relation_snapshot_micros: u64,
+    /// Selected topology jobs admitted to the sliding reorder window.
+    pub relation_schedule_jobs: u64,
+    /// Peak raw/selected relation rows retained before ordered emission.
+    pub relation_schedule_peak_rows: u64,
     pub cpu_worker_threads: u64,
     pub cpu_peak_owned_tasks: u64,
     pub cpu_decode_tasks: u64,
@@ -679,7 +692,10 @@ pub async fn geometry_driver_with_executor(
         create_relation_way_store(&args, &relation_prescan)?;
     // Declare the mmap-owning store after its cleanup guard so error unwinding
     // closes mappings before attempting to remove their directory.
-    let mut relation_way_store = created_relation_way_store;
+    // The forward pass has exclusive access through `Arc::get_mut`. Once the
+    // store is frozen, relation jobs clone the Arc so their read-only mmap
+    // views can outlive the block that scheduled them.
+    let mut relation_way_store = Arc::new(created_relation_way_store);
     info!(
         "relation-way store path: {}",
         relation_way_store.directory().display()
@@ -725,25 +741,36 @@ pub async fn geometry_driver_with_executor(
     let mut resolve_refs: Vec<i64> = Vec::new();
     let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
     let mut prepared_ways: Vec<PreparedWay> = Vec::new();
-    let mut pending_relations = Vec::with_capacity(RELATION_TOPOLOGY_CHUNK_ROWS);
+    let mut pending_relations = VecDeque::with_capacity(RELATION_TOPOLOGY_WINDOW_ROWS);
     let mut last_relation_id = None;
     let mut relation_started = None;
-    stats.relation_topology_chunk_rows = RELATION_TOPOLOGY_CHUNK_ROWS as u64;
+    // Compatibility field: this now reports the sliding reorder-window bound.
+    stats.relation_topology_chunk_rows = RELATION_TOPOLOGY_WINDOW_ROWS as u64;
 
     while let Some(decoded) = stream.next().await {
-        let (decoded, decode_micros) = decoded?;
+        let (decoded, decode_micros) = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                drain_scheduled_relations(&mut pending_relations).await;
+                return Err(error);
+            }
+        };
         stats.blobs += 1;
         stats.blob_decode_micros += decode_micros;
         let process_started = Instant::now();
         match decoded {
             OwnedBlobDecode::Header(header) => {
                 if saw_header {
+                    drain_scheduled_relations(&mut pending_relations).await;
                     return Err(OsmPbfParquetError::InvalidArgument(
                         "input contains more than one OSM header".to_string(),
                     ));
                 }
                 saw_header = true;
-                require_type_sorted(&header)?;
+                if let Err(error) = require_type_sorted(&header) {
+                    drain_scheduled_relations(&mut pending_relations).await;
+                    return Err(error);
+                }
             }
             OwnedBlobDecode::Data(block) => {
                 if !saw_header {
@@ -763,7 +790,8 @@ pub async fn geometry_driver_with_executor(
                             node_store: node_store.as_mut(),
                             node_writer: &mut node_writer,
                             way_writer: &mut way_writer,
-                            relation_way_store: &mut relation_way_store,
+                            relation_way_store: Arc::get_mut(&mut relation_way_store)
+                                .expect("relation jobs start only after the way store freezes"),
                             relation_dependencies: &relation_prescan.result.dependencies,
                             relation_dependency_cursor: &mut relation_dependency_cursor,
                             last_way_id: &mut last_way_id,
@@ -789,7 +817,9 @@ pub async fn geometry_driver_with_executor(
                         way_writer.finish().await?;
                         stats.way_writer = way_writer.stats();
                         node_store.freeze()?;
-                        relation_way_store.freeze()?;
+                        Arc::get_mut(&mut relation_way_store)
+                            .expect("relation jobs start only after the way store freezes")
+                            .freeze()?;
                         record_relation_way_store_stats(&mut stats, &relation_way_store);
                         record_node_index_stats(&mut stats, node_store.as_ref());
                         stats.missing_relation_member_ways = stats
@@ -817,33 +847,42 @@ pub async fn geometry_driver_with_executor(
                         }
                         resource_phase_started = relation_resource_started;
                         relation_started = Some(Instant::now());
-                        process_relation_block(
+                        let relation_block = process_relation_block(
                             &block,
                             true,
                             &mut pending_relations,
                             &relation_way_store,
                             &mut relation_writer,
                             &mut stats,
-                            cpu_executor.pool(),
+                            &cpu_executor,
                             &mut last_relation_id,
                         )
-                        .await?;
+                        .await;
+                        if let Err(error) = relation_block {
+                            drain_scheduled_relations(&mut pending_relations).await;
+                            return Err(error);
+                        }
                     }
                 } else {
-                    process_relation_block(
+                    let relation_block = process_relation_block(
                         &block,
                         false,
                         &mut pending_relations,
                         &relation_way_store,
                         &mut relation_writer,
                         &mut stats,
-                        cpu_executor.pool(),
+                        &cpu_executor,
                         &mut last_relation_id,
                     )
-                    .await?;
+                    .await;
+                    if let Err(error) = relation_block {
+                        drain_scheduled_relations(&mut pending_relations).await;
+                        return Err(error);
+                    }
                 }
             }
             OwnedBlobDecode::Unknown(kind) => {
+                drain_scheduled_relations(&mut pending_relations).await;
                 return Err(OsmPbfParquetError::UnknownBlobType(kind));
             }
         }
@@ -862,7 +901,9 @@ pub async fn geometry_driver_with_executor(
         way_writer.finish().await?;
         stats.way_writer = way_writer.stats();
         node_store.freeze()?;
-        relation_way_store.freeze()?;
+        Arc::get_mut(&mut relation_way_store)
+            .expect("relation jobs start only after the way store freezes")
+            .freeze()?;
         record_relation_way_store_stats(&mut stats, &relation_way_store);
         record_node_index_stats(&mut stats, node_store.as_ref());
         stats.missing_relation_member_ways = stats
@@ -887,14 +928,18 @@ pub async fn geometry_driver_with_executor(
         resource_phase_started = forward_resource_finished;
     }
 
-    write_relation_chunk(
-        std::mem::take(&mut pending_relations),
-        &relation_way_store,
-        &mut relation_writer,
-        &mut stats,
-        cpu_executor.pool(),
-    )
-    .await?;
+    while !pending_relations.is_empty() {
+        if let Err(error) = write_oldest_scheduled_relation(
+            &mut pending_relations,
+            &mut relation_writer,
+            &mut stats,
+        )
+        .await
+        {
+            drain_scheduled_relations(&mut pending_relations).await;
+            return Err(error);
+        }
+    }
     relation_writer.finish().await?;
     stats.relation_writer = relation_writer.stats();
     if let Some(relation_started) = relation_started {
@@ -970,10 +1015,17 @@ fn record_relation_way_store_stats(stats: &mut GeometryRunStats, store: &Relatio
     stats.relation_store_path = Some(store.directory().to_path_buf());
 }
 
-enum PendingRelationRow {
+enum BuiltPendingRelationRow {
     Raw(OwnedInlineRow),
-    Selected(SelectedRelation),
+    Selected(SelectedRelation, BuiltRelationGeometry),
 }
+
+enum ScheduledRow<T> {
+    Ready(OsmPbfParquetResult<T>),
+    Running(oneshot::Receiver<OsmPbfParquetResult<T>>),
+}
+
+type ScheduledRelationRow = ScheduledRow<BuiltPendingRelationRow>;
 
 /// Consume one decoded block after the forward pass reaches its relation
 /// suffix. The transition block may contain leading nodes or ways already
@@ -983,11 +1035,11 @@ enum PendingRelationRow {
 async fn process_relation_block(
     block: &PrimitiveBlock,
     allow_leading_non_relations: bool,
-    pending: &mut Vec<PendingRelationRow>,
-    store: &RelationWayStore,
+    pending: &mut VecDeque<ScheduledRelationRow>,
+    store: &Arc<RelationWayStore>,
     writer: &mut InlineGeometryWriter,
     stats: &mut GeometryRunStats,
-    pool: &rayon::ThreadPool,
+    cpu_executor: &CpuExecutor,
     last_relation_id: &mut Option<i64>,
 ) -> OsmPbfParquetResult<()> {
     let mut entered_relations = !allow_leading_non_relations;
@@ -1020,19 +1072,24 @@ async fn process_relation_block(
                 }
                 *last_relation_id = Some(relation.id());
                 stats.relations += 1;
-                if is_boundary_or_multipolygon(&relation) {
-                    pending.push(PendingRelationRow::Selected(
+                let scheduled = if is_boundary_or_multipolygon(&relation) {
+                    stats.relation_schedule_jobs += 1;
+                    schedule_selected_relation(
                         SelectedRelation::from_relation(&relation)?,
-                    ));
+                        Arc::clone(store),
+                        cpu_executor.clone(),
+                    )
                 } else {
-                    pending.push(PendingRelationRow::Raw(OwnedInlineRow::from_relation(
-                        &relation, None,
-                    )?));
-                }
-                if pending.len() == RELATION_TOPOLOGY_CHUNK_ROWS {
+                    ScheduledRow::Ready(Ok(BuiltPendingRelationRow::Raw(
+                        OwnedInlineRow::from_relation(&relation, None)?,
+                    )))
+                };
+                pending.push_back(scheduled);
+                stats.relation_schedule_peak_rows =
+                    stats.relation_schedule_peak_rows.max(pending.len() as u64);
+                if pending.len() == RELATION_TOPOLOGY_WINDOW_ROWS {
                     stats.relation_snapshot_micros += snapshot_started.elapsed().as_micros() as u64;
-                    write_relation_chunk(std::mem::take(pending), store, writer, stats, pool)
-                        .await?;
+                    write_oldest_scheduled_relation(pending, writer, stats).await?;
                     snapshot_started = Instant::now();
                 }
             }
@@ -1042,54 +1099,118 @@ async fn process_relation_block(
     Ok(())
 }
 
-/// Build selected geometry in parallel while keeping all raw relation rows in
-/// source order. At most one fixed-size chunk of owned roots and WKB is live.
-async fn write_relation_chunk(
-    rows: Vec<PendingRelationRow>,
+/// Admit one selected root to the shared Rayon pool. The store is frozen before
+/// this can be called, so each job owns an Arc only to keep its read-only mmap
+/// views alive while later PBF blocks continue through the coordinator.
+fn schedule_selected_relation(
+    relation: SelectedRelation,
+    store: Arc<RelationWayStore>,
+    cpu_executor: CpuExecutor,
+) -> ScheduledRelationRow {
+    // The Tokio coordinator occupies the sole Rayon worker at width one. Run
+    // inline rather than enqueueing work that could never be picked up.
+    if cpu_executor.worker_threads() == 1 {
+        return ScheduledRow::Ready(build_scheduled_relation(relation, &store, &cpu_executor));
+    }
+
+    let (sender, receiver) = oneshot::channel();
+    let worker_executor = cpu_executor.clone();
+    cpu_executor.pool().spawn_fifo(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            build_scheduled_relation(relation, &store, &worker_executor)
+        }))
+        .unwrap_or_else(|payload| {
+            Err(CpuExecutorError::Panicked(format!(
+                "relation topology: {}",
+                panic_payload_message(payload)
+            ))
+            .into())
+        });
+        let _ = sender.send(result);
+    });
+    ScheduledRow::Running(receiver)
+}
+
+fn build_scheduled_relation(
+    relation: SelectedRelation,
     store: &RelationWayStore,
+    cpu_executor: &CpuExecutor,
+) -> OsmPbfParquetResult<BuiltPendingRelationRow> {
+    let built = build_relation_geometry(&relation, store.frozen_view()?, cpu_executor.pool())?;
+    Ok(BuiltPendingRelationRow::Selected(relation, built))
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Await and emit only the oldest row. Jobs behind it remain live on Rayon,
+/// so a straggler can no longer hold an entire completed chunk at a barrier;
+/// the window slides forward immediately after each ordered emission.
+async fn write_oldest_scheduled_relation(
+    pending: &mut VecDeque<ScheduledRelationRow>,
     writer: &mut InlineGeometryWriter,
     stats: &mut GeometryRunStats,
-    pool: &rayon::ThreadPool,
 ) -> OsmPbfParquetResult<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let frozen_store = store.frozen_view()?;
-    // `par_iter` is indexed, so collect preserves input order. Raw rows do no
-    // pool work but keep their positions beside selected roots.
-    let build_started = Instant::now();
-    let built = pool.install(|| {
-        rows.par_iter()
-            .map(|row| match row {
-                PendingRelationRow::Selected(relation) => {
-                    build_relation_geometry(relation, frozen_store, pool).map(Some)
-                }
-                PendingRelationRow::Raw(_) => Ok(None),
-            })
-            .collect::<OsmPbfParquetResult<Vec<_>>>()
-    })?;
-    stats.relation_chunk_build_wall_micros += build_started.elapsed().as_micros() as u64;
+    let scheduled = pending
+        .pop_front()
+        .expect("ordered relation drain requires one pending row");
+    let wait_started = Instant::now();
+    let built = await_scheduled_row(scheduled).await?;
+    stats.relation_chunk_build_wall_micros += wait_started.elapsed().as_micros() as u64;
 
     let ordered_started = Instant::now();
-    for (row, built) in rows.into_iter().zip(built) {
-        let owned = match (row, built) {
-            (PendingRelationRow::Selected(relation), Some(built)) => {
-                record_built_relation_stats(stats, &built);
-                stats.null_relations += u64::from(built.geometry.is_none());
-                OwnedInlineRow::from_selected_relation(&relation, built.geometry)?
-            }
-            (PendingRelationRow::Raw(row), None) => {
-                stats.null_relations += 1;
-                row
-            }
-            _ => unreachable!("topology output stays aligned with relation rows"),
-        };
-        writer.add_owned(owned)?;
-        stats.emitted_relations += 1;
+    let owned = match built {
+        BuiltPendingRelationRow::Selected(relation, built) => {
+            record_built_relation_stats(stats, &built);
+            stats.null_relations += u64::from(built.geometry.is_none());
+            OwnedInlineRow::from_selected_relation(&relation, built.geometry)?
+        }
+        BuiltPendingRelationRow::Raw(row) => {
+            stats.null_relations += 1;
+            row
+        }
+    };
+    writer.add_owned(owned)?;
+    stats.emitted_relations += 1;
+    // Match the former chunk scheduler's writer polling cadence while the
+    // topology window itself slides one row at a time.
+    if stats
+        .emitted_relations
+        .is_multiple_of(RELATION_TOPOLOGY_WINDOW_ROWS as u64)
+    {
+        writer.cycle().await?;
     }
-    writer.cycle().await?;
     stats.relation_ordered_write_micros += ordered_started.elapsed().as_micros() as u64;
     Ok(())
+}
+
+async fn await_scheduled_row<T>(scheduled: ScheduledRow<T>) -> OsmPbfParquetResult<T> {
+    match scheduled {
+        ScheduledRow::Ready(result) => result,
+        ScheduledRow::Running(receiver) => receiver.await.map_err(|_| {
+            OsmPbfParquetError::InvalidArgument(
+                "relation topology worker exited without returning its row".to_string(),
+            )
+        })?,
+    }
+}
+
+/// An error in the ordered stream must not let detached Rayon jobs outlive
+/// the mmap store's cleanup guard. Their results no longer matter, but waiting
+/// for every receiver keeps teardown deterministic on every platform.
+async fn drain_scheduled_relations(pending: &mut VecDeque<ScheduledRelationRow>) {
+    while let Some(scheduled) = pending.pop_front() {
+        if let ScheduledRow::Running(receiver) = scheduled {
+            let _ = receiver.await;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1291,8 +1412,8 @@ async fn scan_relation_range(
     cpu_executor: &CpuExecutor,
     decode_concurrency: usize,
 ) -> OsmPbfParquetResult<RelationPrescanResult> {
-    // The forward stream reconstructs selected roots one bounded chunk at a
-    // time. The prescan retains only the global member-way dependency set, so
+    // The forward stream reconstructs selected roots through a bounded reorder
+    // window. The prescan retains only the global member-way dependency set, so
     // millions of relation tags and member lists never sit in anonymous RAM
     // throughout the node and way phases.
     let mut prescan = RelationTailPrescan::dependencies_only(is_boundary_or_multipolygon);
@@ -1827,7 +1948,15 @@ fn validate_scheme(path: &str) -> OsmPbfParquetResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::take_sorted_dependency;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use futures::channel::oneshot;
+
+    use super::{ScheduledRow, await_scheduled_row, take_sorted_dependency};
+    use crate::error::OsmPbfParquetResult;
 
     #[test]
     fn sorted_dependency_cursor_is_a_linear_merge() {
@@ -1840,5 +1969,84 @@ mod tests {
 
         assert_eq!(matches, [false, true, false, true, false]);
         assert_eq!(cursor, required.len());
+    }
+
+    #[test]
+    fn sliding_relation_schedule_runs_ahead_but_drains_in_exact_id_order() {
+        fn run_once() -> Vec<usize> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap();
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let later_completed = Arc::new(AtomicUsize::new(0));
+            let (started_sender, started_receiver) = mpsc::channel();
+            let mut pending = VecDeque::new();
+
+            // Model an early selected relation whose overlay is a straggler.
+            // Wait until it occupies one worker before admitting later roots,
+            // making the run-ahead assertion deterministic rather than based
+            // on scheduler timing.
+            let (sender, receiver) = oneshot::channel();
+            let slow_gate = Arc::clone(&gate);
+            pool.spawn_fifo(move || {
+                started_sender.send(()).unwrap();
+                let (lock, condition) = &*slow_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condition.wait(released).unwrap();
+                }
+                sender.send(Ok(0usize)).unwrap();
+            });
+            pending.push_back(ScheduledRow::Running(receiver));
+            started_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("slow relation started");
+
+            // A raw relation is immediately ready but must remain behind ID 0.
+            pending.push_back(ScheduledRow::Ready(Ok(1)));
+            for relation_id in 2..8 {
+                let (sender, receiver) = oneshot::channel();
+                let later_completed = Arc::clone(&later_completed);
+                pool.spawn_fifo(move || {
+                    later_completed.fetch_add(1, Ordering::SeqCst);
+                    let result: OsmPbfParquetResult<usize> = Ok(relation_id);
+                    sender.send(result).unwrap();
+                });
+                pending.push_back(ScheduledRow::Running(receiver));
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while later_completed.load(Ordering::SeqCst) != 6 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                later_completed.load(Ordering::SeqCst),
+                6,
+                "later selected relations should finish while the oldest is blocked"
+            );
+
+            let (lock, condition) = &*gate;
+            *lock.lock().unwrap() = true;
+            condition.notify_one();
+
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let mut emitted = Vec::new();
+                    while let Some(scheduled) = pending.pop_front() {
+                        emitted.push(await_scheduled_row(scheduled).await.unwrap());
+                    }
+                    emitted
+                })
+        }
+
+        let expected: Vec<_> = (0..8).collect();
+        // Repeated runs cover different completion interleavings while the
+        // externally visible order remains byte-deterministic by construction.
+        for _ in 0..4 {
+            assert_eq!(run_once(), expected);
+        }
     }
 }

@@ -8,6 +8,7 @@ use osm_pbf_parquet::cpu_executor::{
 use osm_pbf_parquet::geometry_pipeline::{
     GeometryArgs, NodeBackend, geometry_driver_with_executor,
 };
+use osm_pbf_parquet::inline_geometry::INLINE_PARQUET_FIELD_NAMES;
 
 fn main() -> OsmPbfParquetResult<()> {
     Builder::from_env(Env::default().default_filter_or("info")).init();
@@ -93,13 +94,15 @@ fn main() -> OsmPbfParquetResult<()> {
             .map(|id| id.to_string())
             .unwrap_or_else(|| "null".to_string());
         phases.push(format!(
-            "    {{\"name\": \"relation_stream_and_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"input_relations\": {}, \"relation_rows\": {}, \"topology_rows\": {}, \"cpu_workers\": {}, \"topology_chunk_rows\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"overlay_empty\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"lookup_decode_worker_s_total\": {:.6}, \"assembly_worker_s_total\": {:.6}, \"overlay_wkb_worker_s_total\": {:.6}, \"chunk_build_wall_s\": {:.6}, \"ordered_write_wall_s\": {:.6}, \"snapshot_wall_s\": {:.6}, \"process_cpu_s\": {:.3}, \"process_read_bytes\": {}, \"process_written_bytes\": {}, \"process_major_faults\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
+            "    {{\"name\": \"relation_stream_and_topology_write\", \"measurement\": \"exclusive\", \"wall_s\": {:.6}, \"counters\": {{\"input_relations\": {}, \"relation_rows\": {}, \"topology_rows\": {}, \"cpu_workers\": {}, \"topology_window_rows\": {}, \"scheduled_jobs\": {}, \"peak_pending_rows\": {}, \"slowest_relation_id\": {}, \"slowest_relation_micros\": {}, \"relations_ge_100ms\": {}, \"null_relations\": {}, \"null_unclosed_linework\": {}, \"null_no_closed_rings\": {}, \"overlay_empty\": {}, \"polygon_relations\": {}, \"multipolygon_relations\": {}, \"input_lines\": {}, \"missing_member_geometries\": {}, \"line_joins\": {}, \"reversed_line_joins\": {}, \"stitched_rings\": {}, \"ring_repairs\": {}, \"first_level_groups\": {}, \"first_level_xors\": {}, \"second_level_xors\": {}, \"output_polygons\": {}, \"output_rings\": {}, \"output_vertices\": {}, \"wkb_bytes\": {}, \"lookup_decode_worker_s_total\": {:.6}, \"assembly_worker_s_total\": {:.6}, \"overlay_wkb_worker_s_total\": {:.6}, \"oldest_result_wait_wall_s\": {:.6}, \"ordered_write_wall_s\": {:.6}, \"snapshot_wall_s\": {:.6}, \"process_cpu_s\": {:.3}, \"process_read_bytes\": {}, \"process_written_bytes\": {}, \"process_major_faults\": {}, \"store_required_ways\": {}, \"store_present_ways\": {}, \"store_null_ways\": {}, \"store_missing_ways\": {}, \"store_coordinates\": {}, \"store_index_bytes\": {}, \"store_coordinate_bytes\": {}, \"store_logical_bytes\": {}, \"store_peak_logical_bytes\": {}}}}}",
             stats.relation_phase_micros as f64 / 1_000_000.0,
             stats.relations,
             stats.emitted_relations,
             stats.relation_topology_rows,
             stats.cpu_worker_threads,
             stats.relation_topology_chunk_rows,
+            stats.relation_schedule_jobs,
+            stats.relation_schedule_peak_rows,
             slowest_relation_id,
             stats.relation_topology_slowest_relation_micros,
             stats.relation_topology_relations_ge_100ms,
@@ -147,8 +150,22 @@ fn main() -> OsmPbfParquetResult<()> {
             ("way_arrow_parquet_writer", stats.way_writer),
             ("relation_arrow_parquet_writer", stats.relation_writer),
         ] {
-            phases.push(format!(
-                "    {{\"name\": \"{name}\", \"measurement\": \"overlapping-components\", \"wall_s\": null, \"counters\": {{\"rows\": {}, \"row_append_sampled_rows\": {}, \"row_append_sample_wall_s\": {:.9}, \"row_append_sample_wall_s_max\": {:.9}, \"batches\": {}, \"batch_build_wall_s\": {:.6}, \"task_schedule_wait_wall_s_total\": {:.6}, \"task_schedule_wait_wall_s_max\": {:.6}, \"encode_wall_s_total\": {:.6}, \"row_group_assembly_wall_s_total\": {:.6}, \"object_store_drain_wall_s_total\": {:.6}, \"object_store_commit_wall_s_total\": {:.6}, \"driver_backpressure_wall_s\": {:.6}, \"close_wall_s_total\": {:.6}, \"peak_parquet_memory_bytes\": {}, \"peak_in_progress_parquet_bytes\": {}}}}}",
+            let parquet_fields = INLINE_PARQUET_FIELD_NAMES
+                .iter()
+                .enumerate()
+                .map(|(ordinal, field)| {
+                    format!(
+                        "\"{field}\":{{\"encode_worker_s_total\":{:.6},\"close_worker_s_total\":{:.6},\"peak_memory_bytes\":{},\"peak_in_progress_bytes\":{}}}",
+                        writer.parquet_field_encode_micros[ordinal] as f64 / 1_000_000.0,
+                        writer.parquet_field_close_micros[ordinal] as f64 / 1_000_000.0,
+                        writer.parquet_field_peak_memory_bytes[ordinal],
+                        writer.parquet_field_peak_in_progress_bytes[ordinal],
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut phase = format!(
+                "    {{\"name\": \"{name}\", \"measurement\": \"overlapping-components\", \"wall_s\": null, \"counters\": {{\"rows\": {}, \"row_append_sampled_rows\": {}, \"row_append_sample_wall_s\": {:.9}, \"row_append_sample_wall_s_max\": {:.9}, \"batches\": {}, \"batch_build_wall_s\": {:.6}, \"task_schedule_wait_wall_s_total\": {:.6}, \"task_schedule_wait_wall_s_max\": {:.6}, \"encode_wall_s_total\": {:.6}, \"row_group_assembly_wall_s_total\": {:.6}, \"object_store_drain_wall_s_total\": {:.6}, \"object_store_commit_wall_s_total\": {:.6}, \"driver_backpressure_wall_s\": {:.6}, \"close_wall_s_total\": {:.6}, \"peak_parquet_memory_bytes\": {}, \"peak_in_progress_parquet_bytes\": {}",
                 writer.rows,
                 writer.row_append_sampled_rows,
                 writer.row_append_sample_nanos as f64 / 1_000_000_000.0,
@@ -165,7 +182,11 @@ fn main() -> OsmPbfParquetResult<()> {
                 writer.close_micros as f64 / 1_000_000.0,
                 writer.peak_parquet_memory_bytes,
                 writer.peak_in_progress_parquet_bytes,
-            ));
+            );
+            phase.push_str(", \"parquet_fields\": {");
+            phase.push_str(&parquet_fields);
+            phase.push_str("}}}");
+            phases.push(phase);
         }
 
         let node_backend = match telemetry_args.node_backend {

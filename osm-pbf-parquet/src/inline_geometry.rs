@@ -9,6 +9,7 @@
 //! not declared as the GeoParquet covering: E7 precision reduction can differ
 //! from the decoded coordinate by one floating-point ULP.
 
+use std::cmp::Reverse;
 use std::path::absolute;
 use std::sync::Arc;
 use std::time::Instant;
@@ -387,6 +388,60 @@ impl InlineGeometryOutputTarget {
 
 /// One open Parquet object whose leaf columns are encoded concurrently.
 ///
+/// Stable top-level schema order used by per-field Parquet telemetry.
+///
+/// Node and way schemas use a prefix of this list through `geometry`; way and
+/// relation schemas also include `bbox`. Keeping one fixed array avoids maps
+/// and allocation in the writer hot path.
+pub const INLINE_PARQUET_FIELD_NAMES: [&str; 14] = [
+    "id",
+    "tags",
+    "lat",
+    "lon",
+    "nds",
+    "members",
+    "changeset",
+    "timestamp",
+    "uid",
+    "user",
+    "version",
+    "visible",
+    "geometry",
+    "bbox",
+];
+
+pub const INLINE_PARQUET_FIELD_COUNT: usize = INLINE_PARQUET_FIELD_NAMES.len();
+
+// Seed the first batch with the stable cost shape seen across complete OSM
+// extracts. Every later batch replaces these weights with its own observed
+// field CPU times, so scheduling adapts to the actual data and codec.
+const INITIAL_PARQUET_FIELD_ENCODE_WEIGHTS: [u64; INLINE_PARQUET_FIELD_COUNT] = [
+    150, 400, 850, 1_000, 20, 20, 140, 160, 190, 370, 180, 60, 1_500, 200,
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ParquetFieldStats {
+    encode_micros: [u64; INLINE_PARQUET_FIELD_COUNT],
+    close_micros: [u64; INLINE_PARQUET_FIELD_COUNT],
+    peak_memory_bytes: [usize; INLINE_PARQUET_FIELD_COUNT],
+    peak_in_progress_bytes: [usize; INLINE_PARQUET_FIELD_COUNT],
+}
+
+impl ParquetFieldStats {
+    fn merge(&mut self, other: Self) {
+        for ordinal in 0..INLINE_PARQUET_FIELD_COUNT {
+            self.encode_micros[ordinal] =
+                self.encode_micros[ordinal].saturating_add(other.encode_micros[ordinal]);
+            self.close_micros[ordinal] =
+                self.close_micros[ordinal].saturating_add(other.close_micros[ordinal]);
+            self.peak_memory_bytes[ordinal] =
+                self.peak_memory_bytes[ordinal].max(other.peak_memory_bytes[ordinal]);
+            self.peak_in_progress_bytes[ordinal] =
+                self.peak_in_progress_bytes[ordinal].max(other.peak_in_progress_bytes[ordinal]);
+        }
+    }
+}
+
 /// This is `AsyncArrowWriter` unrolled. That writer only exposes whole-batch
 /// `write`, which walks every leaf column on the calling thread; the wide
 /// inline schema makes that walk the pipeline's critical path. Splitting it is
@@ -416,7 +471,9 @@ struct ParallelParquetFile {
     sink: BufWriter,
     column_encode_threads: usize,
     cpu_executor: CpuExecutor,
+    field_encode_weights: [u64; INLINE_PARQUET_FIELD_COUNT],
     unreported_row_group_assembly_micros: u64,
+    unreported_field_stats: ParquetFieldStats,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -424,6 +481,7 @@ struct ParallelParquetCloseStats {
     row_group_assembly_micros: u64,
     object_store_drain_micros: u64,
     object_store_commit_micros: u64,
+    field_stats: ParquetFieldStats,
 }
 
 impl ParallelParquetFile {
@@ -460,7 +518,9 @@ impl ParallelParquetFile {
             sink,
             column_encode_threads,
             cpu_executor,
+            field_encode_weights: INITIAL_PARQUET_FIELD_ENCODE_WEIGHTS,
             unreported_row_group_assembly_micros: 0,
+            unreported_field_stats: ParquetFieldStats::default(),
         })
     }
 
@@ -512,16 +572,26 @@ impl ParallelParquetFile {
                 .in_progress
                 .take()
                 .expect("row group column writers were created above");
-            self.in_progress = Some(
-                encode_batch_columns(
-                    writers,
-                    &self.schema,
-                    &batch.slice(offset, rows),
-                    self.column_encode_threads,
-                    &self.cpu_executor,
-                )
-                .await?,
-            );
+            let encoded = encode_batch_columns(
+                writers,
+                &self.schema,
+                &batch.slice(offset, rows),
+                self.column_encode_threads,
+                &self.cpu_executor,
+                &self.field_encode_weights,
+            )
+            .await?;
+            for (weight, measured) in self
+                .field_encode_weights
+                .iter_mut()
+                .zip(encoded.field_stats.encode_micros)
+            {
+                if measured != 0 {
+                    *weight = measured;
+                }
+            }
+            self.unreported_field_stats.merge(encoded.field_stats);
+            self.in_progress = Some(encoded.writers);
             self.buffered_rows += rows;
             offset += rows;
 
@@ -543,22 +613,18 @@ impl ParallelParquetFile {
         let Some(writers) = self.in_progress.take() else {
             return Ok(());
         };
-        let chunks = if self.column_encode_threads == 1 {
-            self.cpu_executor
-                .run(CpuTaskClass::Parquet, move || {
-                    writers
-                        .into_iter()
-                        .map(ArrowColumnWriter::close)
-                        .collect::<parquet::errors::Result<Vec<_>>>()
-                })
-                .await??
-        } else {
-            close_column_writers(writers, self.column_encode_threads, &self.cpu_executor).await?
-        };
+        let closed = close_column_writers(
+            writers,
+            &self.schema,
+            self.column_encode_threads,
+            &self.cpu_executor,
+        )
+        .await?;
+        self.unreported_field_stats.merge(closed.field_stats);
 
         let assembly_started = Instant::now();
         let mut row_group = self.writer.next_row_group()?;
-        for chunk in chunks {
+        for chunk in closed.chunks {
             chunk.append_to_row_group(&mut row_group)?;
         }
         row_group.close()?;
@@ -584,6 +650,10 @@ impl ParallelParquetFile {
         std::mem::take(&mut self.unreported_row_group_assembly_micros)
     }
 
+    fn take_field_stats(&mut self) -> ParquetFieldStats {
+        std::mem::take(&mut self.unreported_field_stats)
+    }
+
     async fn close(
         mut self,
         geo_metadata: KeyValue,
@@ -599,6 +669,7 @@ impl ParallelParquetFile {
             row_group_assembly_micros: self.take_row_group_assembly_micros(),
             object_store_drain_micros,
             object_store_commit_micros,
+            field_stats: self.take_field_stats(),
         })
     }
 }
@@ -653,6 +724,82 @@ fn encode_field(
     Ok(writers)
 }
 
+struct EncodedField {
+    ordinal: usize,
+    writers: Vec<ArrowColumnWriter>,
+    encode_micros: u64,
+    memory_bytes: usize,
+    in_progress_bytes: usize,
+}
+
+struct EncodedColumns {
+    writers: Vec<ArrowColumnWriter>,
+    field_stats: ParquetFieldStats,
+}
+
+impl EncodedColumns {
+    fn from_fields(mut fields: Vec<EncodedField>) -> Self {
+        fields.sort_unstable_by_key(|field| field.ordinal);
+        let mut field_stats = ParquetFieldStats::default();
+        let mut writers = Vec::new();
+        for field in fields {
+            field_stats.encode_micros[field.ordinal] =
+                field_stats.encode_micros[field.ordinal].saturating_add(field.encode_micros);
+            field_stats.peak_memory_bytes[field.ordinal] =
+                field_stats.peak_memory_bytes[field.ordinal].max(field.memory_bytes);
+            field_stats.peak_in_progress_bytes[field.ordinal] =
+                field_stats.peak_in_progress_bytes[field.ordinal].max(field.in_progress_bytes);
+            writers.extend(field.writers);
+        }
+        Self {
+            writers,
+            field_stats,
+        }
+    }
+}
+
+fn encode_timed_field(
+    ordinal: usize,
+    field: Arc<Field>,
+    column: ArrayRef,
+    writers: Vec<ArrowColumnWriter>,
+) -> parquet::errors::Result<EncodedField> {
+    let started = Instant::now();
+    let writers = encode_field(&field, &column, writers)?;
+    let encode_micros = elapsed_micros(started);
+    let memory_bytes = writers.iter().map(ArrowColumnWriter::memory_size).sum();
+    let in_progress_bytes = writers
+        .iter()
+        .map(ArrowColumnWriter::get_estimated_total_bytes)
+        .sum();
+    Ok(EncodedField {
+        ordinal,
+        writers,
+        encode_micros,
+        memory_bytes,
+        in_progress_bytes,
+    })
+}
+
+fn validate_telemetry_schema(schema: &Schema) -> OsmPbfParquetResult<()> {
+    if schema.fields().len() > INLINE_PARQUET_FIELD_COUNT {
+        return Err(OsmPbfParquetError::InvalidArgument(format!(
+            "inline geometry schema has {} fields but telemetry supports {INLINE_PARQUET_FIELD_COUNT}",
+            schema.fields().len()
+        )));
+    }
+    for (ordinal, field) in schema.fields().iter().enumerate() {
+        if field.name() != INLINE_PARQUET_FIELD_NAMES[ordinal] {
+            return Err(OsmPbfParquetError::InvalidArgument(format!(
+                "inline geometry field {ordinal} is named {:?}, expected {:?}",
+                field.name(),
+                INLINE_PARQUET_FIELD_NAMES[ordinal]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Encode one batch into a row group's leaf writers.
 ///
 /// Either way the work leaves the ordered driver future. `threads` bounds the
@@ -667,15 +814,17 @@ async fn encode_batch_columns(
     batch: &RecordBatch,
     threads: usize,
     cpu_executor: &CpuExecutor,
-) -> OsmPbfParquetResult<Vec<ArrowColumnWriter>> {
+    field_encode_weights: &[u64; INLINE_PARQUET_FIELD_COUNT],
+) -> OsmPbfParquetResult<EncodedColumns> {
+    validate_telemetry_schema(schema)?;
     let mut remaining = writers.into_iter();
     let mut columns = Vec::with_capacity(schema.fields().len());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+    for (ordinal, (field, column)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let group = remaining
             .by_ref()
             .take(leaf_column_count(field.data_type()))
             .collect::<Vec<_>>();
-        columns.push((Arc::clone(field), Arc::clone(column), group));
+        columns.push((ordinal, Arc::clone(field), Arc::clone(column), group));
     }
     let unclaimed = remaining.count();
     if unclaimed != 0 {
@@ -693,25 +842,41 @@ async fn encode_batch_columns(
         let encoded = cpu_executor
             .run(
                 CpuTaskClass::Parquet,
-                move || -> parquet::errors::Result<Vec<ArrowColumnWriter>> {
+                move || -> parquet::errors::Result<Vec<EncodedField>> {
                     let mut encoded = Vec::new();
-                    for (field, column, group) in columns {
-                        encoded.extend(encode_field(&field, &column, group)?);
+                    for (ordinal, field, column, group) in columns {
+                        encoded.push(encode_timed_field(ordinal, field, column, group)?);
                     }
                     Ok(encoded)
                 },
             )
             .await??;
-        return Ok(encoded);
+        return Ok(EncodedColumns::from_fields(encoded));
     }
 
-    // Round-robin assignment gives the few heavy nested/string fields a better
-    // chance of landing in separate lanes than contiguous chunks would. Each
-    // lane returns schema ordinals so the final flatten is deterministic.
+    // Longest-processing-time-first is the work-conserving scheduler's key:
+    // start expensive fields before short ones so the final lane tail is the
+    // smallest possible. Weights come from the preceding batch after a
+    // first-batch seed and never affect schema-order reassembly.
+    columns.sort_unstable_by_key(|column| (Reverse(field_encode_weights[column.0]), column.0));
+
+    // Greedily place the next-heaviest field onto the lightest lane. Fixed
+    // round-robin made the slow geometry field share a lane with otherwise
+    // useful work, leaving the other lanes idle at every batch tail. Four
+    // balanced bundles preserve the low submission overhead of the original
+    // implementation while adapting to the observed codec/data costs.
     let lane_count = threads.min(columns.len());
     let mut lanes: Vec<Vec<_>> = (0..lane_count).map(|_| Vec::new()).collect();
-    for (ordinal, column) in columns.into_iter().enumerate() {
-        lanes[ordinal % lane_count].push((ordinal, column));
+    let mut lane_weights = vec![0u64; lane_count];
+    for column in columns {
+        let lane = lane_weights
+            .iter()
+            .enumerate()
+            .min_by_key(|(ordinal, weight)| (**weight, *ordinal))
+            .map(|(ordinal, _)| ordinal)
+            .expect("column encoding has at least one lane");
+        lane_weights[lane] = lane_weights[lane].saturating_add(field_encode_weights[column.0]);
+        lanes[lane].push(column);
     }
     let tasks = lanes
         .into_iter()
@@ -723,9 +888,8 @@ async fn encode_batch_columns(
                         CpuTaskClass::Parquet,
                         move || -> parquet::errors::Result<Vec<_>> {
                             lane.into_iter()
-                                .map(|(ordinal, (field, column, group))| {
-                                    encode_field(&field, &column, group)
-                                        .map(|writers| (ordinal, writers))
+                                .map(|(ordinal, field, column, group)| {
+                                    encode_timed_field(ordinal, field, column, group)
                                 })
                                 .collect()
                         },
@@ -734,11 +898,11 @@ async fn encode_batch_columns(
             }
         })
         .collect::<Vec<_>>();
-    let mut encoded_by_field = Vec::new();
+    let mut encoded_fields = Vec::new();
     let mut failure = None;
     for task in join_all(tasks).await {
         match task? {
-            Ok(groups) => encoded_by_field.extend(groups),
+            Ok(fields) => encoded_fields.extend(fields),
             // Await the rest regardless so no task is left detached, then
             // report the first failure.
             Err(error) => failure = failure.or(Some(error)),
@@ -746,27 +910,72 @@ async fn encode_batch_columns(
     }
     match failure {
         Some(error) => Err(error.into()),
-        None => {
-            encoded_by_field.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-            Ok(encoded_by_field
-                .into_iter()
-                .flat_map(|(_, writers)| writers)
-                .collect())
-        }
+        None => Ok(EncodedColumns::from_fields(encoded_fields)),
     }
 }
 
 /// Close leaf writers with the same bounded scheduling used for field encode.
+struct ClosedLeaf {
+    leaf_ordinal: usize,
+    field_ordinal: usize,
+    close_micros: u64,
+    chunk: ArrowColumnChunk,
+}
+
+struct ClosedColumns {
+    chunks: Vec<ArrowColumnChunk>,
+    field_stats: ParquetFieldStats,
+}
+
+fn close_timed_leaf(
+    leaf_ordinal: usize,
+    field_ordinal: usize,
+    writer: ArrowColumnWriter,
+) -> parquet::errors::Result<ClosedLeaf> {
+    let started = Instant::now();
+    let chunk = writer.close()?;
+    Ok(ClosedLeaf {
+        leaf_ordinal,
+        field_ordinal,
+        close_micros: elapsed_micros(started),
+        chunk,
+    })
+}
+
 async fn close_column_writers(
     writers: Vec<ArrowColumnWriter>,
+    schema: &Schema,
     threads: usize,
     cpu_executor: &CpuExecutor,
-) -> OsmPbfParquetResult<Vec<ArrowColumnChunk>> {
-    debug_assert!(threads > 1);
-    let lane_count = threads.min(writers.len());
+) -> OsmPbfParquetResult<ClosedColumns> {
+    validate_telemetry_schema(schema)?;
+    if threads == 0 {
+        return Err(OsmPbfParquetError::InvalidArgument(
+            "column_encode_threads must be greater than zero".to_string(),
+        ));
+    }
+
+    let mut field_ordinals = Vec::new();
+    for (field_ordinal, field) in schema.fields().iter().enumerate() {
+        field_ordinals.extend(std::iter::repeat_n(
+            field_ordinal,
+            leaf_column_count(field.data_type()),
+        ));
+    }
+    if field_ordinals.len() != writers.len() {
+        return Err(OsmPbfParquetError::InvalidArgument(format!(
+            "inline geometry schema describes {} leaf writers but row group has {}",
+            field_ordinals.len(),
+            writers.len()
+        )));
+    }
+
+    let lane_count = threads.min(writers.len()).max(1);
     let mut lanes: Vec<Vec<_>> = (0..lane_count).map(|_| Vec::new()).collect();
-    for (ordinal, writer) in writers.into_iter().enumerate() {
-        lanes[ordinal % lane_count].push((ordinal, writer));
+    for (leaf_ordinal, (writer, field_ordinal)) in
+        writers.into_iter().zip(field_ordinals).enumerate()
+    {
+        lanes[leaf_ordinal % lane_count].push((leaf_ordinal, field_ordinal, writer));
     }
     let tasks = lanes
         .into_iter()
@@ -778,8 +987,8 @@ async fn close_column_writers(
                         CpuTaskClass::Parquet,
                         move || -> parquet::errors::Result<Vec<_>> {
                             lane.into_iter()
-                                .map(|(ordinal, writer)| {
-                                    writer.close().map(|chunk| (ordinal, chunk))
+                                .map(|(leaf_ordinal, field_ordinal, writer)| {
+                                    close_timed_leaf(leaf_ordinal, field_ordinal, writer)
                                 })
                                 .collect()
                         },
@@ -788,19 +997,29 @@ async fn close_column_writers(
             }
         })
         .collect::<Vec<_>>();
-    let mut chunks = Vec::new();
+    let mut closed_leaves = Vec::new();
     let mut failure = None;
     for task in join_all(tasks).await {
         match task? {
-            Ok(lane) => chunks.extend(lane),
+            Ok(lane) => closed_leaves.extend(lane),
             Err(error) => failure = failure.or(Some(error)),
         }
     }
     if let Some(error) = failure {
         return Err(error.into());
     }
-    chunks.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-    Ok(chunks.into_iter().map(|(_, chunk)| chunk).collect())
+    closed_leaves.sort_unstable_by_key(|closed| closed.leaf_ordinal);
+    let mut field_stats = ParquetFieldStats::default();
+    let mut chunks = Vec::with_capacity(closed_leaves.len());
+    for closed in closed_leaves {
+        field_stats.close_micros[closed.field_ordinal] =
+            field_stats.close_micros[closed.field_ordinal].saturating_add(closed.close_micros);
+        chunks.push(closed.chunk);
+    }
+    Ok(ClosedColumns {
+        chunks,
+        field_stats,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -843,8 +1062,35 @@ pub struct InlineGeometryWriterStats {
     /// Caller wall time closing files, including final row-group encode,
     /// footer creation, final object-store drain, and sink shutdown.
     pub close_micros: u64,
+    /// Summed worker CPU time spent encoding each top-level Arrow field, in
+    /// [`INLINE_PARQUET_FIELD_NAMES`] order. Lanes overlap, so these values are
+    /// not additive with writer wall time.
+    pub parquet_field_encode_micros: [u64; INLINE_PARQUET_FIELD_COUNT],
+    /// Summed worker CPU time closing each field's Parquet leaf writers.
+    pub parquet_field_close_micros: [u64; INLINE_PARQUET_FIELD_COUNT],
+    /// Largest encoder memory footprint observed for each field after a batch.
+    pub parquet_field_peak_memory_bytes: [usize; INLINE_PARQUET_FIELD_COUNT],
+    /// Largest encoded-size estimate observed for each field after a batch.
+    pub parquet_field_peak_in_progress_bytes: [usize; INLINE_PARQUET_FIELD_COUNT],
     pub peak_parquet_memory_bytes: usize,
     pub peak_in_progress_parquet_bytes: usize,
+}
+
+impl InlineGeometryWriterStats {
+    fn merge_parquet_field_stats(&mut self, fields: ParquetFieldStats) {
+        for ordinal in 0..INLINE_PARQUET_FIELD_COUNT {
+            self.parquet_field_encode_micros[ordinal] = self.parquet_field_encode_micros[ordinal]
+                .saturating_add(fields.encode_micros[ordinal]);
+            self.parquet_field_close_micros[ordinal] = self.parquet_field_close_micros[ordinal]
+                .saturating_add(fields.close_micros[ordinal]);
+            self.parquet_field_peak_memory_bytes[ordinal] = self.parquet_field_peak_memory_bytes
+                [ordinal]
+                .max(fields.peak_memory_bytes[ordinal]);
+            self.parquet_field_peak_in_progress_bytes[ordinal] = self
+                .parquet_field_peak_in_progress_bytes[ordinal]
+                .max(fields.peak_in_progress_bytes[ordinal]);
+        }
+    }
 }
 
 struct ActiveFile {
@@ -858,6 +1104,7 @@ struct PendingWriteResult {
     encode_await_micros: u64,
     row_group_assembly_micros: u64,
     object_store_drain_micros: u64,
+    field_stats: ParquetFieldStats,
 }
 
 /// Asynchronous raw-OSM + geometry Parquet sink with synchronous row input.
@@ -940,12 +1187,13 @@ impl InlineGeometryWriter {
         next_file_number: u64,
     ) -> Self {
         let bboxes = (options.partition != OSMType::Node).then(BboxBuilder::default);
+        let osm = Box::new(OSMArrowBuilder::for_partition(options.partition.clone()));
         Self {
             options,
             cpu_executor,
             target,
             next_file_number,
-            osm: Box::new(OSMArrowBuilder::new()),
+            osm,
             geometries: BinaryBuilder::new(),
             bboxes,
             pending_summary: GeometrySummary::default(),
@@ -1437,6 +1685,7 @@ impl InlineGeometryWriter {
             .stats
             .object_store_drain_micros
             .saturating_add(completed.object_store_drain_micros);
+        self.stats.merge_parquet_field_stats(completed.field_stats);
         let active = completed.active;
         self.stats.peak_parquet_memory_bytes = self
             .stats
@@ -1512,12 +1761,14 @@ impl InlineGeometryWriter {
             let encode_await_micros = elapsed_micros(encode_started);
             let row_group_assembly_micros = active.file.take_row_group_assembly_micros();
             let object_store_drain_micros = active.file.drain().await?;
+            let field_stats = active.file.take_field_stats();
             OsmPbfParquetResult::Ok(PendingWriteResult {
                 active,
                 writer_task_schedule_wait_micros,
                 encode_await_micros,
                 row_group_assembly_micros,
                 object_store_drain_micros,
+                field_stats,
             })
         }));
         // `tokio::spawn` does not poll synchronously. Wait only for the first
@@ -1561,6 +1812,7 @@ impl InlineGeometryWriter {
             .stats
             .object_store_commit_micros
             .saturating_add(close.object_store_commit_micros);
+        self.stats.merge_parquet_field_stats(close.field_stats);
         Ok(())
     }
 }
@@ -1847,7 +2099,19 @@ mod tests {
                     bounded.write_batch(batch).await.unwrap();
                     bounded.drain().await.unwrap();
                 }
-                bounded.close(metadata()).await.unwrap();
+                let close_stats = bounded.close(metadata()).await.unwrap();
+                assert!(
+                    close_stats.field_stats.encode_micros.iter().sum::<u64>() > 0,
+                    "field encode telemetry should observe worker CPU"
+                );
+                assert!(
+                    close_stats.field_stats.peak_memory_bytes[12] > 0,
+                    "geometry encoder memory should be attributed to geometry"
+                );
+                assert!(
+                    close_stats.field_stats.peak_in_progress_bytes[13] > 0,
+                    "bbox encoder bytes should be attributed to bbox"
+                );
                 let bytes = object_bytes(&store, path.as_ref()).await;
                 assert_eq!(
                     bytes, reference_bytes,
