@@ -194,9 +194,7 @@ fn many_ways_block(first_way_id: i64, count: i64, max_node_id: i64) -> Vec<u8> {
     let mut block = osmformat::PrimitiveBlock::new();
     block.stringtable = protobuf::MessageField::some(stringtable);
     block.primitivegroup.push(group);
-    block
-        .write_to_bytes()
-        .expect("failed to encode way block")
+    block.write_to_bytes().expect("failed to encode way block")
 }
 
 fn geometry_way_block() -> Vec<u8> {

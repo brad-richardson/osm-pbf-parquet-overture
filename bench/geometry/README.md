@@ -1,115 +1,57 @@
 # Node, way, and relation geometry experiment
 
-This directory is an extract-scale correctness and performance laboratory for
-OSM node/way/relation geometry. It does **not** change the converter's production
-schema yet.
-
-The common output contract is deliberately small:
-
-```text
-type=node/*.parquet  id int64, geometry WKB
-type=way/*.parquet   id int64, geometry WKB nullable
-```
-
-The baked-in `overture-base` working-set profile adds one internal partition:
+This directory is the correctness and performance laboratory behind the
+purpose-built Rust geometry path. The current `osm-pbf-geometry` production
+surface deliberately has one output contract: existing raw OSM columns with
+nullable geometry and bbox appended, partitioned by raw element type:
 
 ```text
-type=relation_way/*.parquet  id int64, geometry LineString WKB nullable
+type=node/*.parquet      raw columns + Point WKB
+type=way/*.parquet       raw columns + LineString/Polygon WKB nullable + bbox
+type=relation/*.parquet  raw columns + Polygon/MultiPolygon WKB nullable + bbox
 ```
 
-These are direct member ways needed by selected Base relations. They remain
-LineStrings even when the same OSM way is a Polygon in `type=way`, matching the
-full-build Overture relation path's use of the pre-polygonized way view.
+Node and way output contains every raw row; there is no feature-selection
+profile. Relation topology currently remains an explicit region-scale option
+and emits selected `type=boundary|multipolygon` roots. It does not yet preserve
+non-geometry relation rows; that is the next bounded streaming relation change.
+Direct relation-member way coordinates remain private local scratch and are
+never published as `type=relation_way`.
 
-An explicit region-scale experiment can additionally write:
-
-```text
-type=relation/*.parquet  id int64, geometry Polygon/MultiPolygon WKB nullable
-```
-
-Every selected relation gets a row, including dangling or empty linework as a
-null geometry.
-
-All four partition writers emit real GeoParquet metadata. Keeping geometry as
-an `id + geometry` sidecar lets us measure geometry construction separately
-and avoids rewriting the current wide OSM table while the design is still in
-motion.
-
-All four omit `crs`, invoking GeoParquet's OGC:CRS84 default. The Sedona
+Every writer emits real GeoParquet metadata and omits `crs`, invoking
+GeoParquet's OGC:CRS84 default. The Sedona
 reference sets this writer option explicitly; its SRID-0 default would emit
 `crs: null`, which means unknown rather than longitude/latitude CRS84.
-Sedona 1.9 also creates a physical `geometry_bbox` covering column by default;
-the reference selects its `legacy` covering mode so the timed projection is
-strictly `id + geometry`. Covering-column overhead belongs in a separate
-production-layout comparison.
 
-The `osm-pbf-geometry` binary is the first purpose-built Rust implementation.
-In its default `complete` profile it reads a `Sort.Type_then_ID` PBF once,
-stores regional node coordinates in a bounded packed hash table, writes node
-Points, freezes the index at the first way, resolves each way without globally
-exploding refs, and stops at the relation section. It writes only narrow
-two-column sidecars; DuckDB, Spark, GEOS, and Python are not in its production
-path.
+The binary reads a `Sort.Type_then_ID` PBF once, stores node coordinates in the
+selected sparse or mmap-rank backend, writes node Points, freezes the index at
+the first way, resolves and encodes ways in parallel without globally exploding
+refs, and stops the forward reader at the relation section. When topology is
+enabled, the retained tail prescan drives the subsequent relation phase.
+DuckDB, Spark, GEOS, and Python are not in its production path.
 
 ```bash
 cargo build --release --bin osm-pbf-geometry
 target/release/osm-pbf-geometry \
   --input extract.osm.pbf \
-  --output geometry-sidecar \
+  --output osm-with-geometry \
   --node-memory-mb 4096
 ```
 
-### Baked-in Overture Base working set
+### Region-scale relation topology
 
-`--profile overture-base` is pinned to tf-data-platform commit `ddb5b13b`.
-It is deliberately code, not a user-supplied Osmium-style filter:
+Selected relations have `type=boundary|multipolygon`. Only their direct way
+members are dependencies; exact lowercase `subarea` is excluded, repeated way
+refs retain their first member position, and node/relation members are ignored
+with counters. Nested-relation expansion depth is exactly zero, matching the
+current Overture/Sedona path.
 
-```bash
-target/release/osm-pbf-geometry \
-  --input relation-complete-extract.osm.pbf \
-  --output base-geometry-sidecar \
-  --profile overture-base \
-  --node-memory-mb 4096
-```
-
-The profile applies a conservative rule-anchored necessary condition for the
-four OSM-fed Base types: infrastructure, land, land use, and water. An AST
-audit against the pinned checkout covered all 152 top-level rules and 589
-broad-reachable matching assignments with zero false negatives. Geometry and
-secondary clauses are intentionally relaxed, so some false positives remain.
-Bare `natural=coastline` no longer qualifies; a coastline carrying an
-independent matching tag such as `place=islet` or
-`man_made=breakwater` remains eligible.
-
-Re-run that guard whenever the pinned rule inventory changes:
-
-```bash
-bench/geometry/audit_overture_base_filter.py \
-  --tf-data-platform /path/to/tf-data-platform
-```
-
-This is a Base-only optimization profile, not a replacement for Overture's
-shared geometry dataset: buildings, transportation, and other downstream
-themes require their own audited profiles before being pruned.
-
-Selected relations must have `type=boundary|multipolygon` and a Base rule
-anchor. Only their direct way members are dependencies; exact lowercase
-`subarea` is excluded, repeated way refs retain their first member position,
-and node/relation members are ignored with counters. Nested-relation expansion
-depth is therefore exactly zero, matching the current Overture/Sedona path.
-
-The PBF has no footer index. Base mode starts up to 1 GiB from EOF,
+The PBF has no footer index. Relation mode starts up to 1 GiB from EOF,
 resynchronizes to two validated PBF blob frames, and widens backward until it
 observes data preceding the relation section. Small regional extracts are
 prescanned in full; on a type-sorted planet this is intended to touch only the
 relation tail plus a small part of the way section. The forward pass still
-retains every node coordinate because nodes precede the selected ways. A later
-reverse relation→way→node pass can prune that index, at the cost of a selected
-way-ref spool.
-
-Without another flag, this milestone emits dependency LineStrings but performs
-no polygon topology and writes no `type=relation` data. That remains the stable
-comparison path.
+retains every node coordinate because every way is part of the public output.
 
 For the first end-to-end relation experiment, provide an explicit local
 scratch parent:
@@ -117,8 +59,7 @@ scratch parent:
 ```bash
 target/release/osm-pbf-geometry \
   --input relation-complete-extract.osm.pbf \
-  --output base-with-relations \
-  --profile overture-base \
+  --output osm-with-relations \
   --relation-topology \
   --relation-scratch-dir /local/nvme/osm-relation-scratch \
   --relation-scratch-limit-gb 128
@@ -138,11 +79,12 @@ investigation; otherwise its unique child is removed after telemetry.
 
 This first topology implementation is region-scale. The relation-tail prescan
 retains selected root tags and members as Rust objects in memory. Millions of
-planet roots need a bounded root spool before the topology flag should be
-treated as a planet architecture.
+planet roots need the planned bounded same-stream relation phase before the
+topology flag should be treated as a planet architecture.
 
-Compare a Rust relation sidecar with a Sedona GeoParquet reference using the
-relation-specific topology validator:
+Compare the inline relation partition with the Sedona GeoParquet reference
+using the relation-specific topology validator. The candidate may contain the
+wide inline schema; the reference remains the strict `id + geometry` oracle:
 
 ```bash
 bench/geometry/validate_relations.py \
@@ -154,11 +96,11 @@ bench/geometry/validate_relations.py \
   --json /tmp/maine-relation-comparison.json
 ```
 
-The default requires identical ID coverage. `--reference-superset` is for the
-Maine comparison where Sedona contains every multipolygon/boundary root but
-the Rust candidate contains only Base-selected roots: every candidate ID must
-still exist in the reference, while reference-only IDs are reported as a
-diagnostic. Both modes gate strict `id + nullable WKB` physical schema and
+The default requires identical ID coverage. `--reference-superset` remains
+available for historical filtered candidates: every candidate ID must still
+exist in the reference, while reference-only IDs are reported as a diagnostic.
+Both modes require the reference's strict `id + nullable WKB` physical schema,
+the candidate's int64 `id` plus binary-WKB `geometry` projection, valid
 GeoParquet metadata, unique IDs, candidate coverage, null/malformed/empty/Z/M
 state, exact top-level Polygon versus MultiPolygon type, validity, CCW
 exteriors, clockwise nondegenerate interiors, and `ST_Equals`.
@@ -176,28 +118,9 @@ doing so duplicates a 421,000-position Maine ring across its exploded rows and
 exceeded an 8 GB DuckDB limit. Non-finite ordinates and raw-stat parse failures
 become row-level hard failures rather than aborting an Arrow vector.
 
-For planet scoping without creating output or allocating the node index, run
-only the tail selector:
-
-```bash
-target/release/osm-pbf-geometry \
-  --input planet.osm.pbf \
-  --profile overture-base \
-  --dependency-report-only
-```
-
-The normal stats line and optional `BENCH_PHASES_JSON` record the selected
-relations, unique member ways, ignored nested members, range start, and
-logical bytes read.
-
-The report-only path was exercised against the local 2026-08-03 planet
-(94,197,298,196 bytes). It resynchronized at byte 93,124,606,685, selected
-6,642,575 Base relation roots and 31,761,276 unique direct member ways, and
-finished in 22.78 seconds with 380 MiB maximum RSS. The selector recorded
-40,278,945 retained member occurrences, 8,515 ignored nested members, and 34
-excluded `subarea` members. It read a 1.073 GB unique tail span; its 1.207 GB
-logical-read counter also includes the overlapping 128 MiB resynchronization
-window. No output directory or node index was created.
+The former Base filter, sidecar layout, dependency-only report, and node-index
+report remain represented by the benchmark code and historical results below,
+but they are no longer runtime branches of `osm-pbf-geometry`.
 
 The input must advertise `Sort.Type_then_ID`, not merely happen to be ordered.
 This makes the one-pass dependency assumption testable. `osmium sort` adds the
@@ -212,6 +135,11 @@ and WKB per way; caller-reused buffers are a straightforward hot-path
 optimization after the regional benchmark establishes
 where time is actually going. The regional packed hash index is deliberately
 not presented as the planet backend.
+
+The remainder of this document is a chronological experiment log. Commands
+containing removed options such as `--profile` or `--output-layout` describe the
+historical build that produced their measurements; they are intentionally not
+the current CLI reference.
 
 ## Pinned semantics
 
@@ -1273,8 +1201,8 @@ dependency this tool exists to remove.
 
 On the strength of the measurement above, relation topology is no longer an
 experiment. `--experimental-relation-topology` became `--relation-topology`;
-the old spelling still parses as an alias so recorded invocations keep
-working.
+the compatibility alias was later removed when the production surface was
+collapsed. Recorded invocations using the old spelling are historical.
 
 The stated correctness contract for relation geometry is now:
 
@@ -1636,3 +1564,30 @@ mixes two changes; direction is unambiguous, split is not.)
 
 **Still serial.** CPU 426s against a 258.8s wall is 1.65 cores of ~20. The
 ordered driver remains the shape of the problem.
+
+## Node-only bounded column encoding and one production lane (2026-08-13)
+
+The follow-up split Parquet's wide inline row group by top-level Arrow field.
+Encoding those fields concurrently was a clear node-phase win: driver wait fell
+from roughly 48-50 seconds to 1-2 seconds, and measured node time improved
+17-24% under the 6 GiB Poland cap and 52% uncapped. Enabling the same fan-out
+for ways was neutral uncapped and 5-30% slower under the cap because concurrent
+encoder buffers displaced mmap node-index pages. The production choice is
+therefore node-only fan-out; way and relation Parquet encode remain width one.
+
+Width four matched wider trials because the heaviest field dominates. The
+writer now groups fields into at most four Tokio blocking lanes, caps the whole
+runtime blocking pool at `--worker-threads`, and uses one lane when the worker
+limit is one. The integration determinism fixture compares those serial and
+parallel paths byte-for-byte while forcing both row-group boundaries and file
+rotation. A lower-level oracle also compares widths one and four directly with
+Arrow's stock `AsyncArrowWriter` across a batch that splits row groups.
+
+The same consolidation removed experimental choices from the production
+binary. `osm-pbf-geometry` now always emits complete inline node/way rows and
+always uses the measured parallel way implementation. The sidecar layout,
+Overture Base feature profile, sorted-ref prefetch, serial-way switch,
+dependency-only report, and node-index-only report are no longer CLI branches.
+Their modules and measurements remain available as benchmark/reference
+material. Sparse versus mmap-rank and the real memory, scratch, compression,
+decode, and file-shaping controls remain.

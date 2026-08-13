@@ -27,30 +27,23 @@ both text and JSON reports; a mismatch makes the runner fail. Wrappers that
 expose phase telemetry write `<tool>.phases.json` beside the normal timing
 logs.
 
-The wrapper defaults to `RUST_GEOMETRY_PROFILE=complete`, which is the only
-apples-to-apples lane for the common Sedona/DuckDB validator. Set
-`RUST_GEOMETRY_PROFILE=overture-base` for the pinned Base working-set
-experiment; it intentionally filters public rows and adds
-`type=relation_way` in sidecar layout, so validate its selection contract separately rather than
-against the complete reference output.
-
-The Rust wrapper also accepts
-`RUST_GEOMETRY_OUTPUT_LAYOUT=sidecar|inline-id`. Inline layout preserves the
-raw twelve OSM columns and appends GeoParquet WKB plus a physical bbox
-covering, in input ID order.
+The Rust wrapper has one complete inline lane. It preserves every raw node and
+way row, appends GeoParquet WKB, adds a physical bbox covering to ways, and
+writes in input ID order. Nodes keep their existing lon/lat columns instead of
+duplicating four bbox values. The geometry validator accepts that wide
+candidate while keeping Sedona/DuckDB references on the strict two-column
+oracle schema.
 
 A third layout, `inline-spatial`, routed rows into bounded Hilbert lanes to
 make bbox scans cheaper. It was measured (see `geometry/README.md`) and then
 removed: read-optimized output is not what this tool is for. The recorded
 result was roughly 2.1-2.4x faster warm bbox queries for 88% slower writes.
 
-For a full-planet node-index experiment without writing the much larger Point
-sidecar, set `RUST_GEOMETRY_NODE_BACKEND=mmap-rank`,
-`RUST_GEOMETRY_NODE_SCRATCH_DIR` to a fast local-NVMe parent, and
-`RUST_GEOMETRY_NODE_INDEX_REPORT_ONLY=1`. Fixed 2^28-ID shards use a presence
-bitmap, rank prefixes, and packed coordinates. The scratch limit is configured
-by `RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB` in binary GiB. Each run creates a
-unique child; it is deleted after telemetry unless
+For the planet path, set `RUST_GEOMETRY_NODE_BACKEND=mmap-rank` and
+`RUST_GEOMETRY_NODE_SCRATCH_DIR` to a fast local-NVMe parent. Fixed 2^28-ID
+shards use a presence bitmap, rank prefixes, and packed coordinates. The
+scratch limit is configured by `RUST_GEOMETRY_NODE_SCRATCH_LIMIT_GB` in binary
+GiB. Each run creates a unique child; it is deleted after telemetry unless
 `RUST_GEOMETRY_KEEP_NODE_INDEX=1`, and the supplied parent is never removed.
 
 The full geometry validator refuses more than five million rows per side by

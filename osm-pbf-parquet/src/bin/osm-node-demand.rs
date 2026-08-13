@@ -206,6 +206,9 @@ fn main() -> ExitCode {
         println!("note                 way-tag selection only; relation member ways");
         println!("                     are excluded, so this is a lower bound");
     }
-    println!("elapsed              {:.1}s", started.elapsed().as_secs_f64());
+    println!(
+        "elapsed              {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
     ExitCode::SUCCESS
 }

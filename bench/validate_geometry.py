@@ -3,10 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["duckdb==1.5.5", "pyarrow==25.0.0"]
 # ///
-"""Type-aware equality check for node/way GeoParquet sidecars.
+"""Type-aware equality check for node/way GeoParquet geometry.
 
-Both inputs are strict GeoParquet sidecars using ``type=node/*.parquet`` and
-``type=way/*.parquet`` with exactly ``id`` and binary-WKB ``geometry`` columns.
+The reference is a strict two-column sidecar. The candidate may be that same
+shape or the production inline schema; only its ``id`` and binary-WKB
+``geometry`` columns participate in the comparison.
 
 The validator deliberately does not reduce equality to ST_Equals: reversed
 LineStrings, extra collinear vertices, and Polygon/MultiPolygon type changes
@@ -64,10 +65,17 @@ def inspect_metadata(label: str, osm_type: str, files: list[Path]):
     for path in files:
         schema = pq.read_schema(path)
         physical_columns = schema.names
-        if physical_columns != ["id", "geometry"]:
+        exact_sidecar = physical_columns == ["id", "geometry"]
+        has_projection = "id" in physical_columns and "geometry" in physical_columns
+        if label == "reference" and not exact_sidecar:
             errors.append(
                 f"{label}/{osm_type}: physical columns are {physical_columns!r}, "
                 f"expected exactly ['id', 'geometry'], in {path.name}"
+            )
+        elif not has_projection:
+            errors.append(
+                f"{label}/{osm_type}: physical columns are {physical_columns!r}, "
+                f"expected at least id and geometry, in {path.name}"
             )
         else:
             if not pa.types.is_int64(schema.field("id").type):

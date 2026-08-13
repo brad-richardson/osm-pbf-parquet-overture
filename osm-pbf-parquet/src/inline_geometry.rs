@@ -22,11 +22,18 @@ use object_store::buffered::BufWriter;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use osmpbf::{DenseNode, Node, RelMemberType, Relation, Way};
-use parquet::arrow::async_writer::AsyncArrowWriter;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_writer::{
+    ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, ArrowWriterOptions,
+    compute_leaves,
+};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::errors::ParquetError;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::ColumnPath;
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use log::info;
@@ -53,6 +60,12 @@ pub struct InlineGeometryOptions {
     /// Force each Arrow record batch to a completed Parquet row group. Spatial
     /// multiplexers enable this to bound encoder memory per active lane.
     pub flush_row_group_after_batch: bool,
+    /// Maximum number of blocking tasks used to encode one row group's leaf
+    /// columns. One is the serial reference path. Wider encoding is worthwhile
+    /// while nodes stream straight through, but each lane holds encoder buffers,
+    /// so callers should keep this small and leave it at one for page-cache-bound
+    /// partitions such as ways.
+    pub column_encode_threads: usize,
     /// Multipart part/buffer size retained by the direct object-store writer.
     pub object_store_buffer_bytes: usize,
     /// Maximum in-flight multipart parts for one active output object.
@@ -73,6 +86,7 @@ impl InlineGeometryOptions {
             target_file_bytes: DEFAULT_FILE_BYTES,
             max_row_group_rows: None,
             flush_row_group_after_batch: false,
+            column_encode_threads: 1,
             object_store_buffer_bytes: DEFAULT_OBJECT_STORE_BUFFER_BYTES,
             object_store_max_concurrency: DEFAULT_OBJECT_STORE_MAX_CONCURRENCY,
             file_stem,
@@ -103,6 +117,11 @@ impl InlineGeometryOptions {
         if self.max_row_group_rows == Some(0) {
             return Err(OsmPbfParquetError::InvalidArgument(
                 "inline geometry max row group rows must be greater than 0".to_string(),
+            ));
+        }
+        if self.column_encode_threads == 0 {
+            return Err(OsmPbfParquetError::InvalidArgument(
+                "inline geometry column encode threads must be greater than 0".to_string(),
             ));
         }
         if self.object_store_buffer_bytes == 0 || self.object_store_max_concurrency == 0 {
@@ -359,8 +378,374 @@ impl InlineGeometryOutputTarget {
     }
 }
 
+/// One open Parquet object whose leaf columns are encoded concurrently.
+///
+/// This is `AsyncArrowWriter` unrolled. That writer only exposes whole-batch
+/// `write`, which walks every leaf column on the calling thread; the wide
+/// inline schema makes that walk the pipeline's critical path. Splitting it is
+/// the entire reason this type exists.
+///
+/// Everything else here is a deliberate transcription of `ArrowWriter`: the
+/// row-group row-count split, the post-write flush test, and the drain of the
+/// in-memory buffer into the object store all have to match it exactly, or row
+/// groups land on different boundaries and the output bytes change.
+///
+/// Encoded bytes are unaffected by the fan-out. A leaf's byte stream is a pure
+/// function of the values written to it, in order, plus the writer properties;
+/// concurrency changes neither, and row groups are still assembled in schema
+/// order by [`Self::flush_row_group`].
+struct ParallelParquetFile {
+    /// Parquet writer over an in-memory buffer that is drained to `sink` after
+    /// every batch. `AsyncArrowWriter` is itself an `ArrowWriter<Vec<u8>>` plus
+    /// that same drain step.
+    writer: SerializedFileWriter<Vec<u8>>,
+    factory: ArrowRowGroupWriterFactory,
+    schema: Arc<Schema>,
+    /// One writer per Parquet leaf for the row group currently accumulating
+    /// batches, or `None` between row groups.
+    in_progress: Option<Vec<ArrowColumnWriter>>,
+    buffered_rows: usize,
+    max_row_group_rows: Option<usize>,
+    sink: BufWriter,
+    column_encode_threads: usize,
+}
+
+impl ParallelParquetFile {
+    fn try_new(
+        sink: BufWriter,
+        schema: Arc<Schema>,
+        properties: WriterProperties,
+        column_encode_threads: usize,
+    ) -> OsmPbfParquetResult<Self> {
+        // The byte-bounded row group split consults the encoder's running size
+        // estimate mid-batch, which this type does not reproduce. Nothing sets
+        // it, so refuse rather than silently pick different boundaries.
+        if properties.max_row_group_bytes().is_some() {
+            return Err(OsmPbfParquetError::InvalidArgument(
+                "inline geometry writer does not implement byte-bounded row groups".to_string(),
+            ));
+        }
+        let max_row_group_rows = properties.max_row_group_row_count();
+        let options = ArrowWriterOptions::new().with_properties(properties);
+        // Going through `ArrowWriter` rather than `SerializedFileWriter`
+        // directly is what embeds the encoded Arrow schema in the file
+        // metadata, which readers use to recover the exact Arrow types.
+        let (writer, factory) =
+            ArrowWriter::try_new_with_options(Vec::new(), Arc::clone(&schema), options)?
+                .into_serialized_writer()?;
+        Ok(Self {
+            writer,
+            factory,
+            schema,
+            in_progress: None,
+            buffered_rows: 0,
+            max_row_group_rows,
+            sink,
+            column_encode_threads,
+        })
+    }
+
+    /// Bytes handed to the object store so far, excluding the in-progress row
+    /// group. Matches `AsyncArrowWriter::bytes_written`.
+    fn bytes_written(&self) -> usize {
+        self.writer.bytes_written()
+    }
+
+    fn memory_size(&self) -> usize {
+        self.in_progress.as_ref().map_or(0, |writers| {
+            writers.iter().map(ArrowColumnWriter::memory_size).sum()
+        })
+    }
+
+    fn in_progress_size(&self) -> usize {
+        self.in_progress.as_ref().map_or(0, |writers| {
+            writers
+                .iter()
+                .map(ArrowColumnWriter::get_estimated_total_bytes)
+                .sum()
+        })
+    }
+
+    /// Encode one batch, completing a row group whenever one fills.
+    ///
+    /// Mirrors `ArrowWriter::write`'s row-count split: a batch that would
+    /// overshoot the limit is cut at exactly the boundary so the first piece
+    /// fills the current row group and the remainder starts the next. That
+    /// recursion is a loop here because this is an async fn.
+    async fn write_batch(&mut self, batch: &RecordBatch) -> OsmPbfParquetResult<()> {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            if self.in_progress.is_none() {
+                let row_group_index = self.writer.flushed_row_groups().len();
+                self.in_progress = Some(self.factory.create_column_writers(row_group_index)?);
+                self.buffered_rows = 0;
+            }
+            let remaining = batch.num_rows() - offset;
+            let rows = match self.max_row_group_rows {
+                // `buffered_rows < max_rows` holds because the flush below runs
+                // the moment they are equal, so this always takes at least one
+                // row and the loop makes progress.
+                Some(max_rows) => remaining.min(max_rows - self.buffered_rows),
+                None => remaining,
+            };
+
+            let writers = self
+                .in_progress
+                .take()
+                .expect("row group column writers were created above");
+            self.in_progress = Some(
+                encode_batch_columns(
+                    writers,
+                    &self.schema,
+                    &batch.slice(offset, rows),
+                    self.column_encode_threads,
+                )
+                .await?,
+            );
+            self.buffered_rows += rows;
+            offset += rows;
+
+            if self
+                .max_row_group_rows
+                .is_some_and(|max_rows| self.buffered_rows >= max_rows)
+            {
+                self.flush_row_group().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the in-progress column writers and append them as a row group.
+    ///
+    /// Closing flushes each column's final page and its dictionary, so it is
+    /// encode work too and fans out the same way.
+    async fn flush_row_group(&mut self) -> OsmPbfParquetResult<()> {
+        let Some(writers) = self.in_progress.take() else {
+            return Ok(());
+        };
+        let chunks = if self.column_encode_threads == 1 {
+            tokio::task::spawn_blocking(move || {
+                writers
+                    .into_iter()
+                    .map(ArrowColumnWriter::close)
+                    .collect::<parquet::errors::Result<Vec<_>>>()
+            })
+            .await??
+        } else {
+            close_column_writers(writers, self.column_encode_threads).await?
+        };
+
+        let mut row_group = self.writer.next_row_group()?;
+        for chunk in chunks {
+            chunk.append_to_row_group(&mut row_group)?;
+        }
+        row_group.close()?;
+        self.buffered_rows = 0;
+        Ok(())
+    }
+
+    /// Hand everything the Parquet writer has emitted to the object store.
+    async fn drain(&mut self) -> OsmPbfParquetResult<()> {
+        let buffer = std::mem::take(self.writer.inner_mut());
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        self.sink.write_all(&buffer).await?;
+        Ok(())
+    }
+
+    async fn close(mut self, geo_metadata: KeyValue) -> OsmPbfParquetResult<()> {
+        self.writer.append_key_value_metadata(geo_metadata);
+        self.flush_row_group().await?;
+        self.writer.finish()?;
+        self.drain().await?;
+        self.sink.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// Number of Parquet leaf columns one top-level Arrow field expands to.
+///
+/// Mirrors the walk `ArrowColumnWriterFactory` makes over the same types. It is
+/// used only to chunk the column writers, and every chunk is checked against
+/// the leaves actually computed for its field, so a wrong count fails the batch
+/// instead of quietly writing a column into the wrong leaf.
+fn leaf_column_count(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => leaf_column_count(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| leaf_column_count(field.data_type()))
+            .sum(),
+        _ => 1,
+    }
+}
+
+/// Encode one top-level Arrow field into the leaf writers beneath it.
+///
+/// Levels are computed here rather than for the whole batch up front. They are
+/// a per-row expansion of the column, so computing them one field at a time
+/// keeps only one field's worth live.
+fn encode_field(
+    field: &Field,
+    column: &ArrayRef,
+    mut writers: Vec<ArrowColumnWriter>,
+) -> parquet::errors::Result<Vec<ArrowColumnWriter>> {
+    let leaves = compute_leaves(field, column)?;
+    // A short group means `leaf_column_count` disagrees with the writer
+    // factory's own walk of these types. Fail rather than quietly encode a
+    // column into the wrong leaf.
+    if leaves.len() != writers.len() {
+        return Err(ParquetError::General(format!(
+            "inline geometry field {} produced {} leaves for {} column writers",
+            field.name(),
+            leaves.len(),
+            writers.len()
+        )));
+    }
+    for (writer, leaf) in writers.iter_mut().zip(leaves) {
+        writer.write(&leaf)?;
+    }
+    Ok(writers)
+}
+
+/// Encode one batch into a row group's leaf writers.
+///
+/// Either way the work leaves the ordered driver future, which is the whole
+/// pipeline's single core. `threads` bounds the number of blocking tasks; the
+/// writers are reassembled in schema order and each leaf sees its values in
+/// batch order, so the encoded bytes are the same at every width and match what
+/// `ArrowRowGroupWriter::write` would have produced.
+///
+/// These are ordinary blocking tasks rather than a second thread pool. The
+/// useful width is bounded by the field count and the heaviest column, not by
+/// how many threads Tokio's blocking pool happens to offer.
+async fn encode_batch_columns(
+    writers: Vec<ArrowColumnWriter>,
+    schema: &Schema,
+    batch: &RecordBatch,
+    threads: usize,
+) -> OsmPbfParquetResult<Vec<ArrowColumnWriter>> {
+    let mut remaining = writers.into_iter();
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        let group = remaining
+            .by_ref()
+            .take(leaf_column_count(field.data_type()))
+            .collect::<Vec<_>>();
+        columns.push((Arc::clone(field), Arc::clone(column), group));
+    }
+    let unclaimed = remaining.count();
+    if unclaimed != 0 {
+        return Err(OsmPbfParquetError::InvalidArgument(format!(
+            "inline geometry schema left {unclaimed} column writers unclaimed"
+        )));
+    }
+
+    if threads == 0 {
+        return Err(OsmPbfParquetError::InvalidArgument(
+            "column_encode_threads must be greater than zero".to_string(),
+        ));
+    }
+    if threads == 1 || columns.len() <= 1 {
+        let encoded = tokio::task::spawn_blocking(
+            move || -> parquet::errors::Result<Vec<ArrowColumnWriter>> {
+                let mut encoded = Vec::new();
+                for (field, column, group) in columns {
+                    encoded.extend(encode_field(&field, &column, group)?);
+                }
+                Ok(encoded)
+            },
+        )
+        .await??;
+        return Ok(encoded);
+    }
+
+    // Round-robin assignment gives the few heavy nested/string fields a better
+    // chance of landing in separate lanes than contiguous chunks would. Each
+    // lane returns schema ordinals so the final flatten is deterministic.
+    let lane_count = threads.min(columns.len());
+    let mut lanes: Vec<Vec<_>> = (0..lane_count).map(|_| Vec::new()).collect();
+    for (ordinal, column) in columns.into_iter().enumerate() {
+        lanes[ordinal % lane_count].push((ordinal, column));
+    }
+    let tasks = lanes
+        .into_iter()
+        .map(|lane| {
+            tokio::task::spawn_blocking(move || -> parquet::errors::Result<Vec<_>> {
+                lane.into_iter()
+                    .map(|(ordinal, (field, column, group))| {
+                        encode_field(&field, &column, group).map(|writers| (ordinal, writers))
+                    })
+                    .collect()
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut encoded_by_field = Vec::new();
+    let mut failure = None;
+    for task in tasks {
+        match task.await? {
+            Ok(groups) => encoded_by_field.extend(groups),
+            // Await the rest regardless so no task is left running detached,
+            // then report the first failure.
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    match failure {
+        Some(error) => Err(error.into()),
+        None => {
+            encoded_by_field.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+            Ok(encoded_by_field
+                .into_iter()
+                .flat_map(|(_, writers)| writers)
+                .collect())
+        }
+    }
+}
+
+/// Close leaf writers with the same bounded scheduling used for field encode.
+async fn close_column_writers(
+    writers: Vec<ArrowColumnWriter>,
+    threads: usize,
+) -> OsmPbfParquetResult<Vec<ArrowColumnChunk>> {
+    debug_assert!(threads > 1);
+    let lane_count = threads.min(writers.len());
+    let mut lanes: Vec<Vec<_>> = (0..lane_count).map(|_| Vec::new()).collect();
+    for (ordinal, writer) in writers.into_iter().enumerate() {
+        lanes[ordinal % lane_count].push((ordinal, writer));
+    }
+    let tasks = lanes
+        .into_iter()
+        .map(|lane| {
+            tokio::task::spawn_blocking(move || -> parquet::errors::Result<Vec<_>> {
+                lane.into_iter()
+                    .map(|(ordinal, writer)| writer.close().map(|chunk| (ordinal, chunk)))
+                    .collect()
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut chunks = Vec::new();
+    let mut failure = None;
+    for task in tasks {
+        match task.await? {
+            Ok(lane) => chunks.extend(lane),
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    chunks.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    Ok(chunks.into_iter().map(|(_, chunk)| chunk).collect())
+}
+
 struct ActiveFile {
-    writer: AsyncArrowWriter<BufWriter>,
+    file: ParallelParquetFile,
     summary: GeometrySummary,
 }
 
@@ -473,13 +858,13 @@ impl InlineGeometryWriter {
     pub fn in_progress_parquet_bytes(&self) -> usize {
         self.active_file
             .as_ref()
-            .map_or(0, |active| active.writer.in_progress_size())
+            .map_or(0, |active| active.file.in_progress_size())
     }
 
     pub fn parquet_memory_bytes(&self) -> usize {
         self.active_file
             .as_ref()
-            .map_or(0, |active| active.writer.memory_size())
+            .map_or(0, |active| active.file.memory_size())
     }
 
     /// High-water mark sampled immediately after a batch is encoded and before
@@ -848,19 +1233,20 @@ impl InlineGeometryWriter {
 
     fn open_active_file(&mut self) -> OsmPbfParquetResult<()> {
         let path = self.next_path();
-        let buffer = BufWriter::with_capacity(
+        let sink = BufWriter::with_capacity(
             Arc::clone(&self.target.store),
             path,
             self.options.object_store_buffer_bytes,
         )
         .with_max_concurrency(self.options.object_store_max_concurrency);
-        let writer = AsyncArrowWriter::try_new(
-            buffer,
+        let file = ParallelParquetFile::try_new(
+            sink,
             inline_geometry_schema(&self.options.partition),
-            Some(writer_properties(&self.options)?),
+            writer_properties(&self.options)?,
+            self.options.column_encode_threads,
         )?;
         self.active_file = Some(ActiveFile {
-            writer,
+            file,
             summary: GeometrySummary::default(),
         });
         Ok(())
@@ -881,11 +1267,11 @@ impl InlineGeometryWriter {
         self.pending_wait_micros += waited.elapsed().as_micros() as u64;
         self.peak_parquet_memory_bytes = self
             .peak_parquet_memory_bytes
-            .max(active.writer.memory_size());
+            .max(active.file.memory_size());
         self.peak_in_progress_parquet_bytes = self
             .peak_in_progress_parquet_bytes
-            .max(active.writer.in_progress_size());
-        let file_bytes = active.writer.bytes_written() + active.writer.in_progress_size();
+            .max(active.file.in_progress_size());
+        let file_bytes = active.file.bytes_written() + active.file.in_progress_size();
         self.active_file = Some(active);
         if file_bytes >= self.options.target_file_bytes {
             self.close_active_file().await?;
@@ -925,34 +1311,35 @@ impl InlineGeometryWriter {
             .ok_or(OsmPbfParquetError::WriterClosed)?;
         active.summary.merge(summary);
 
-        // `AsyncArrowWriter::write` is async in name only: Arrow encoding, page
-        // assembly, and zstd all run synchronously on the caller. Moving it to a
-        // blocking thread takes that off the ordered driver future, which is the
-        // whole pipeline's single core.
+        // Arrow encoding, page assembly, and zstd are all synchronous CPU work,
+        // and `write_batch` hands each field's share of it to a blocking task.
+        // This spawn is only the orchestrator that awaits them, so it belongs
+        // on the runtime rather than the blocking pool; what it buys is that
+        // none of it sits on the ordered driver future, which is the whole
+        // pipeline's single core.
         let flush_row_group = self.options.flush_row_group_after_batch;
-        self.pending_write = Some(tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                active.writer.write(&batch).await?;
-                if flush_row_group {
-                    active.writer.flush().await?;
-                }
-                OsmPbfParquetResult::Ok(active)
-            })
+        self.pending_write = Some(tokio::spawn(async move {
+            active.file.write_batch(&batch).await?;
+            if flush_row_group {
+                active.file.flush_row_group().await?;
+            }
+            active.file.drain().await?;
+            OsmPbfParquetResult::Ok(active)
         }));
         Ok(())
     }
 
     async fn close_active_file(&mut self) -> OsmPbfParquetResult<()> {
-        let Some(mut active) = self.active_file.take() else {
+        let Some(active) = self.active_file.take() else {
             return Ok(());
         };
-        active.writer.append_key_value_metadata(KeyValue::new(
+        let geo_metadata = KeyValue::new(
             "geo".to_string(),
             active
                 .summary
                 .geoparquet_metadata(self.options.partition != OSMType::Node),
-        ));
-        active.writer.close().await?;
+        );
+        active.file.close(geo_metadata).await?;
         Ok(())
     }
 }
@@ -1085,6 +1472,7 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::{ObjectStore, ObjectStoreExt};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::async_writer::AsyncArrowWriter;
 
     use super::*;
 
@@ -1151,6 +1539,90 @@ mod tests {
             .bytes()
             .await
             .unwrap()
+    }
+
+    fn way_batch(ids: &[i64]) -> RecordBatch {
+        let store = Arc::new(InMemory::new());
+        let mut builder = InlineGeometryWriter::with_object_store(
+            options(OSMType::Way),
+            store,
+            Path::from("unused"),
+        )
+        .unwrap();
+        for &id in ids {
+            let geometry = (id % 3 != 0).then(|| {
+                linestring(&[
+                    (-70.0 + id as f64 / 10_000.0, 43.0),
+                    (-67.0, 47.0 + id as f64 / 10_000.0),
+                ])
+            });
+            builder.add_owned(row(id, OSMType::Way, geometry)).unwrap();
+        }
+
+        let raw = builder.osm.finish().unwrap();
+        let mut columns = raw.columns().to_vec();
+        columns.push(Arc::new(builder.geometries.finish()) as ArrayRef);
+        columns.push(Arc::new(builder.bboxes.as_mut().unwrap().finish().unwrap()) as ArrayRef);
+        RecordBatch::try_new(inline_geometry_schema(&OSMType::Way), columns).unwrap()
+    }
+
+    #[test]
+    fn bounded_column_writer_matches_stock_arrow_bytes() {
+        runtime().block_on(async {
+            // These batch sizes cross the four-row limit twice. Matching only
+            // one batch would miss the most delicate part of the transcription:
+            // Arrow's split of a batch between the current and next row group.
+            let batches = [way_batch(&[1, 2, 3]), way_batch(&[4, 5, 6, 7, 8])];
+            let mut writer_options = options(OSMType::Way);
+            writer_options.max_row_group_rows = Some(4);
+            let schema = inline_geometry_schema(&OSMType::Way);
+            let metadata = || KeyValue::new("test-oracle".to_string(), "same".to_string());
+
+            let reference_store = Arc::new(InMemory::new());
+            let reference_path = Path::from("reference.parquet");
+            let reference_sink = BufWriter::with_capacity(
+                reference_store.clone(),
+                reference_path.clone(),
+                1024 * 1024,
+            )
+            .with_max_concurrency(1);
+            let mut reference = AsyncArrowWriter::try_new(
+                reference_sink,
+                Arc::clone(&schema),
+                Some(writer_properties(&writer_options).unwrap()),
+            )
+            .unwrap();
+            for batch in &batches {
+                reference.write(batch).await.unwrap();
+            }
+            reference.append_key_value_metadata(metadata());
+            reference.close().await.unwrap();
+            let reference_bytes = object_bytes(&reference_store, reference_path.as_ref()).await;
+
+            for width in [1, 4] {
+                let store = Arc::new(InMemory::new());
+                let path = Path::from(format!("bounded-{width}.parquet"));
+                let sink = BufWriter::with_capacity(store.clone(), path.clone(), 1024 * 1024)
+                    .with_max_concurrency(1);
+                let mut bounded = ParallelParquetFile::try_new(
+                    sink,
+                    Arc::clone(&schema),
+                    writer_properties(&writer_options).unwrap(),
+                    width,
+                )
+                .unwrap();
+                for batch in &batches {
+                    bounded.write_batch(batch).await.unwrap();
+                    bounded.drain().await.unwrap();
+                }
+                bounded.close(metadata()).await.unwrap();
+                let bytes = object_bytes(&store, path.as_ref()).await;
+                assert_eq!(
+                    bytes, reference_bytes,
+                    "column encode width {width} diverged from AsyncArrowWriter"
+                );
+            }
+        });
     }
 
     fn geo_metadata(bytes: Bytes) -> String {
@@ -1450,7 +1922,19 @@ mod tests {
             .is_err()
         );
 
-        let options = options(OSMType::Node).with_file_stem("../escape");
+        let invalid_stem_options = options(OSMType::Node).with_file_stem("../escape");
+        let store = Arc::new(InMemory::new());
+        assert!(
+            InlineGeometryWriter::with_object_store(
+                invalid_stem_options,
+                store,
+                Path::from("wide")
+            )
+            .is_err()
+        );
+
+        let mut options = options(OSMType::Node);
+        options.column_encode_threads = 0;
         let store = Arc::new(InMemory::new());
         assert!(
             InlineGeometryWriter::with_object_store(options, store, Path::from("wide")).is_err()

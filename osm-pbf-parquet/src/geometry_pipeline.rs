@@ -1,21 +1,19 @@
-//! Streaming geometry generation for sidecar and inline output layouts.
+//! Streaming inline geometry generation for type-sorted OSM PBFs.
 //!
 //! This path is intentionally separate from the wide raw-Parquet transcode.
-//! Complete mode reads a `Sort.Type_then_ID` PBF once: node coordinates are
-//! indexed before ways and every node/way geometry is emitted immediately.
-//! Overture Base mode first range-reads the relation tail to select direct
-//! member-way dependencies, then performs the same forward stream while
-//! filtering public roots. Sidecar output publishes relation-member ways as a
-//! separate raw LineString partition; inline output keeps that intermediate
-//! local. An Overture-Base-only opt-in additionally retains those roots,
-//! persists their resolved linework in local scratch, and assembles relation
-//! Polygon/MultiPolygon rows with the pure-Rust `i_overlay` backend. That
-//! backend is deterministic and agrees with Sedona to within the published E7
-//! precision, but is not byte-identical to JTS.
+//! It reads a `Sort.Type_then_ID` PBF once: node coordinates are indexed before
+//! ways and every raw node/way row is emitted immediately with geometry. The
+//! region-scale relation opt-in first range-reads the relation tail for direct
+//! member-way dependencies, keeps that linework in local scratch, and assembles
+//! selected `type=boundary|multipolygon` rows with the pure-Rust `i_overlay`
+//! backend. That backend is deterministic and agrees with Sedona to within the
+//! published E7 precision, but is not byte-identical to JTS.
 //!
 //! Relation assembly is intentionally region-scale: it keeps selected relation
 //! tags and members in memory after the tail prescan. A planet run needs a
-//! separate root spool before this becomes its topology architecture.
+//! bounded streaming relation phase before this becomes its planet topology
+//! architecture. Until then, relation output contains selected geometry roots,
+//! not every raw relation row.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,7 +25,7 @@ use log::info;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
-use osmpbf::{AsyncBlobReader, BlobDecode, Element, PrimitiveBlock, Relation};
+use osmpbf::{AsyncBlobReader, BlobDecode, Element, PrimitiveBlock};
 use rayon::prelude::*;
 use sysinfo::{CpuRefreshKind, RefreshKind, System};
 use url::Url;
@@ -36,20 +34,19 @@ use crate::error::{OsmPbfParquetError, OsmPbfParquetResult};
 use crate::geo_wkb::ParsedGeometry;
 use crate::geometry::{
     CoordinateE7, EncodedWayGeometry, WayGeometryType, encode_coordinate_point_wkb,
-    encode_relation_way_linestring_wkb, encode_resolved_way_wkb, point_digest,
-    relation_way_linestring_is_publishable, resolve_way_coordinates,
+    encode_resolved_way_wkb, point_digest, relation_way_linestring_is_publishable,
+    resolve_way_coordinates,
 };
 use crate::geometry_input::GeometryInput;
-use crate::geometry_sidecar::{GeometryPartition, GeometrySidecarOptions, GeometrySidecarWriter};
 use crate::inline_geometry::{InlineGeometryOptions, InlineGeometryWriter, OwnedInlineRow};
 use crate::mmap_rank_node_location::{
     MmapRankConfig, MmapRankNodeLocationStore, ScratchPersistence,
 };
 use crate::node_location::{DuplicatePolicy, NodeLocationStore, SparseNodeLocationStore};
 use crate::osm_arrow::OSMType;
-use crate::overture_base_filter::{BaseElementKind, is_tight_base_root_candidate};
 use crate::relation_prescan::{
     RelationDependencySelection, RelationPrescanResult, RelationTailPrescan, SelectedRelation,
+    is_boundary_or_multipolygon,
 };
 use crate::relation_topology::{
     NullRelationGeometryReason, OVERTURE_RELATION_XOR_GROUP_SIZE, RelationRingAssemblyStats,
@@ -67,6 +64,9 @@ const INITIAL_RELATION_TAIL_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
 const BYTES_IN_GIB: u64 = 1024 * 1024 * 1024;
 /// Caps WKB retained between parallel topology and the sequential writer.
 const RELATION_TOPOLOGY_CHUNK_RELATIONS: usize = 256;
+/// More lanes did not improve the measured node encode because the heaviest
+/// field dominates. Keep the encoder working set bounded even on large hosts.
+const NODE_COLUMN_ENCODE_THREADS: usize = 4;
 const SLOW_RELATION_MICROS: u64 = 100_000;
 
 /// CLI and library configuration for the dedicated geometry binary.
@@ -80,39 +80,16 @@ pub struct GeometryArgs {
     #[arg(short, long)]
     pub input: String,
 
-    /// Output root. Base mode also writes type=relation_way; the experimental
-    /// topology opt-in additionally writes type=relation.
+    /// Output root for inline raw OSM rows plus geometry and bbox.
     #[arg(short, long, default_value = "./geometry")]
     pub output: String,
-
-    /// Published row layout. Sidecar writes only id+geometry; inline appends
-    /// geometry+bbox to the existing raw OSM columns.
-    #[arg(long, value_enum, default_value_t = GeometryOutputLayout::Sidecar)]
-    pub output_layout: GeometryOutputLayout,
-
-    /// Geometry working set to emit. `overture-base` is pinned in the binary
-    /// and includes direct relation-member way dependencies without following
-    /// nested relations.
-    #[arg(long, value_enum, default_value_t = GeometryProfile::Complete)]
-    pub profile: GeometryProfile,
-
-    /// Run only the Overture Base relation dependency prescan. No geometry or
-    /// output directory is created. Intended for scope and range-I/O audits.
-    #[arg(long)]
-    pub dependency_report_only: bool,
-
-    /// Build and freeze only the selected node index, create no geometry
-    /// output, and stop at the first way. Mutually exclusive with the relation
-    /// dependency report.
-    #[arg(long)]
-    pub node_index_report_only: bool,
 
     /// Zstd compression level, 1-22, or 0 for no compression.
     #[arg(long, default_value_t = 3)]
     pub compression: u8,
 
-    /// Tokio runtime and relation-topology worker count. PBF decode and
-    /// node/way construction still preserve block order.
+    /// Shared width for the Tokio runtime, its blocking pool, way resolution,
+    /// and relation topology. PBF blocks and emitted rows remain ordered.
     #[arg(long)]
     pub worker_threads: Option<usize>,
 
@@ -123,39 +100,6 @@ pub struct GeometryArgs {
     /// trades memory for throughput. 1 decodes inline.
     #[arg(long, default_value_t = 4)]
     pub decode_concurrency: usize,
-
-    /// Warm each block's node-coordinate pages in ascending node order before
-    /// resolving its ways.
-    ///
-    /// A way's refs are scattered across the node ID space, so resolving them
-    /// in input order is one synchronous page fault per miss at queue depth
-    /// one. Touching the same pages in sorted order first lets the kernel read
-    /// ahead and lets one 4 KiB fetch serve many lookups. It costs a second
-    /// pass over the block's refs and changes no output.
-    #[arg(long)]
-    pub prefetch_way_refs: bool,
-
-    /// Resolve each block's way refs across cores before encoding them.
-    ///
-    /// Once the node index is frozen it is immutable and `get` takes `&self`,
-    /// so a block's lookups are independent and can run in parallel. Ordered
-    /// output is unaffected: results land in input order and the encode/write
-    /// loop stays strictly sequential. Where `--prefetch-way-refs` raises queue
-    /// depth only for pages it can predict, this raises it for every lookup,
-    /// which is what a drive sitting idle at queue depth one calls for.
-    /// Accepted for compatibility; the fan-out is on by default now. Kept so
-    /// existing command lines and scripts keep working.
-    #[arg(long)]
-    pub parallel_way_resolve: bool,
-
-    /// Resolve and encode ways strictly sequentially.
-    ///
-    /// The fan-out is byte-identical at any width and measured faster in both
-    /// regimes -- with the index resident it still halves the way phase,
-    /// because per-way encode is CPU parallelism rather than fault overlap. This
-    /// exists to isolate it when debugging, and for the determinism tests.
-    #[arg(long, conflicts_with = "parallel_way_resolve")]
-    pub no_parallel_way_resolve: bool,
 
     /// Input object-store read buffer size.
     #[arg(long, default_value_t = 16)]
@@ -203,7 +147,7 @@ pub struct GeometryArgs {
     #[arg(long)]
     pub keep_node_index: bool,
 
-    /// Assemble selected Overture Base relations into Polygon/MultiPolygon
+    /// Assemble `type=boundary|multipolygon` relations into Polygon/MultiPolygon
     /// geometry with deterministic pure-Rust i_overlay topology.
     ///
     /// Geometry agrees with Sedona to within the published E7 coordinate
@@ -211,13 +155,14 @@ pub struct GeometryArgs {
     /// ring orientation; it is not byte-identical to JTS, and integer overlay
     /// never will be. See bench/geometry/README.md for the measurement.
     ///
-    /// Still region-scale: selected roots are retained in memory after the
-    /// tail prescan, so a planet run needs a bounded root spool first.
-    #[arg(long, alias = "experimental-relation-topology")]
+    /// Still region-scale: selected roots are retained in memory after the tail
+    /// prescan and non-geometry relation rows are not emitted. A bounded
+    /// same-stream relation phase is required before this is planet-complete.
+    #[arg(long)]
     pub relation_topology: bool,
 
-    /// Existing local directory under which the experimental relation backend
-    /// creates one unique relation-way store child.
+    /// Existing local directory under which the relation backend creates one
+    /// unique relation-way store child.
     #[arg(long)]
     pub relation_scratch_dir: Option<PathBuf>,
 
@@ -229,27 +174,6 @@ pub struct GeometryArgs {
     /// its unique run child is removed after telemetry is written.
     #[arg(long)]
     pub keep_relation_store: bool,
-}
-
-/// Baked-in geometry working-set profiles.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum GeometryProfile {
-    /// Emit every node and way, matching the original sidecar experiment.
-    #[default]
-    Complete,
-    /// Emit rule-anchored Overture Base root candidates pinned to
-    /// tf-data-platform ddb5b13b, plus direct relation-member way inputs.
-    OvertureBase,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum GeometryOutputLayout {
-    /// Narrow `(id, geometry)` reference/consumer sidecars.
-    #[default]
-    Sidecar,
-    /// Existing raw OSM columns followed by geometry and bbox, in input ID
-    /// order, streamed directly to the final files.
-    InlineId,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -268,29 +192,7 @@ impl GeometryArgs {
         }
         validate_scheme(&self.input)?;
         validate_scheme(&self.output)?;
-        if self.dependency_report_only && self.profile != GeometryProfile::OvertureBase {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "--dependency-report-only requires --profile overture-base".to_string(),
-            ));
-        }
-        if self.dependency_report_only && self.node_index_report_only {
-            return Err(OsmPbfParquetError::InvalidArgument(
-                "--dependency-report-only and --node-index-report-only are mutually exclusive"
-                    .to_string(),
-            ));
-        }
         if self.relation_topology {
-            if self.profile != GeometryProfile::OvertureBase {
-                return Err(OsmPbfParquetError::InvalidArgument(
-                    "--relation-topology requires --profile overture-base".to_string(),
-                ));
-            }
-            if self.dependency_report_only || self.node_index_report_only {
-                return Err(OsmPbfParquetError::InvalidArgument(
-                    "--relation-topology writes geometry and cannot be combined with a report-only mode"
-                        .to_string(),
-                ));
-            }
             if self.relation_scratch_dir.is_none() {
                 return Err(OsmPbfParquetError::InvalidArgument(
                     "--relation-scratch-dir is required for --relation-topology".to_string(),
@@ -404,11 +306,6 @@ impl GeometryArgs {
             })
     }
 
-    /// Whether the way phase fans out. On unless explicitly disabled.
-    pub fn use_parallel_way_resolve(&self) -> bool {
-        !self.no_parallel_way_resolve
-    }
-
     pub fn get_worker_threads(&self) -> usize {
         self.worker_threads.unwrap_or_else(|| {
             let system = System::new_with_specifics(
@@ -417,6 +314,10 @@ impl GeometryArgs {
             system.cpus().len().max(1)
         })
     }
+
+    pub fn node_column_encode_threads(&self) -> usize {
+        NODE_COLUMN_ENCODE_THREADS.min(self.get_worker_threads())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -424,11 +325,9 @@ pub struct GeometryRunStats {
     pub blobs: u64,
     pub nodes: u64,
     pub emitted_nodes: u64,
-    pub filtered_nodes: u64,
     pub null_nodes: u64,
     pub ways: u64,
     pub emitted_ways: u64,
-    pub filtered_ways: u64,
     pub relation_member_ways: u64,
     pub missing_relation_member_ways: u64,
     pub null_relation_member_ways: u64,
@@ -487,13 +386,10 @@ pub struct GeometryRunStats {
     pub node_index_peak_logical_file_bytes: u64,
     pub node_index_growths: u32,
     pub node_index_path: Option<std::path::PathBuf>,
-    pub stopped_at_ways: bool,
     pub stopped_at_relations: bool,
     pub node_phase_micros: u64,
     pub way_phase_micros: u64,
     pub relation_phase_micros: u64,
-    /// Distinct node IDs touched by the sorted prefetch pass.
-    pub prefetched_refs: u64,
     /// Wall time inside `Blob::decode`: decompression plus protobuf parsing.
     pub blob_decode_micros: u64,
     /// Wall time turning decoded blocks into indexed coordinates and rows.
@@ -541,7 +437,7 @@ enum Phase {
     Ways,
 }
 
-struct BasePrescan {
+struct RelationPrescan {
     result: RelationPrescanResult,
     start_offset: u64,
     bytes_read: u64,
@@ -556,7 +452,6 @@ struct BasePrescan {
 struct PreparedWay {
     refs_start: usize,
     refs_len: usize,
-    emit_root: bool,
     emit_relation_input: bool,
     missing: u64,
     /// Resolved points, retained only when the relation path still needs them.
@@ -566,9 +461,6 @@ struct PreparedWay {
 
 struct GeometryBlockState<'a> {
     phase: &'a mut Phase,
-    prefetch_way_refs: bool,
-    prefetch_buffer: &'a mut Vec<i64>,
-    parallel_way_resolve: bool,
     /// Every ref of every way in the block, concatenated in element order.
     resolve_refs: &'a mut Vec<i64>,
     /// Coordinates for `resolve_refs`, index for index.
@@ -577,39 +469,16 @@ struct GeometryBlockState<'a> {
     prepared_ways: &'a mut Vec<PreparedWay>,
     /// Pool the way fan-out runs on. Sized by `--worker-threads` so a
     /// CPU-limited container is not oversubscribed by rayon's global pool.
-    way_pool: Option<&'a rayon::ThreadPool>,
+    way_pool: &'a rayon::ThreadPool,
     node_store: &'a mut dyn NodeLocationStore,
-    node_writer: &'a mut Option<GeometryOutputWriter>,
-    way_writer: &'a mut GeometryOutputWriter,
-    relation_way_writer: Option<&'a mut GeometrySidecarWriter>,
+    node_writer: &'a mut Option<InlineGeometryWriter>,
+    way_writer: &'a mut InlineGeometryWriter,
     relation_way_store: Option<&'a mut RelationWayStore>,
-    profile: GeometryProfile,
     relation_dependencies: Option<&'a RelationDependencySelection>,
     relation_dependency_cursor: &'a mut usize,
     last_way_id: &'a mut Option<i64>,
     stats: &'a mut GeometryRunStats,
     started: Instant,
-}
-
-enum GeometryOutputWriter {
-    Sidecar(Box<GeometrySidecarWriter>),
-    Inline(Box<InlineGeometryWriter>),
-}
-
-impl GeometryOutputWriter {
-    async fn cycle(&mut self) -> OsmPbfParquetResult<()> {
-        match self {
-            Self::Sidecar(writer) => writer.cycle().await,
-            Self::Inline(writer) => writer.cycle().await,
-        }
-    }
-
-    async fn finish(&mut self) -> OsmPbfParquetResult<()> {
-        match self {
-            Self::Sidecar(writer) => writer.finish().await,
-            Self::Inline(writer) => writer.finish().await,
-        }
-    }
 }
 
 /// A decoded blob that owns its contents.
@@ -637,37 +506,26 @@ fn decode_owned_blob(blob: osmpbf::Blob) -> OsmPbfParquetResult<(OwnedBlobDecode
     Ok((decoded, started.elapsed().as_micros() as u64))
 }
 
-/// Build valid GeoParquet geometry output without materializing way refs in a
-/// query engine. Inline layouts attach geometry to the raw row while it is
-/// already in memory; sidecar remains the narrow comparison/reference layout.
-pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<GeometryRunStats> {
+/// Build inline GeoParquet geometry without materializing way refs in a query
+/// engine. Geometry is attached while each raw OSM row is already in memory.
+pub async fn geometry_driver(args: GeometryArgs) -> OsmPbfParquetResult<GeometryRunStats> {
     args.validate()?;
     let started = Instant::now();
-    if !args.dependency_report_only && !args.node_index_report_only {
-        ensure_output_empty(&args.output).await?;
-    }
+    ensure_output_empty(&args.output).await?;
 
     let input = GeometryInput::open(
         &args.input,
         args.input_buffer_size_mb.saturating_mul(BYTES_IN_MB),
     )
     .await?;
-    if args.node_index_report_only {
-        return node_index_report(&args, &input, started).await;
-    }
-    let base_prescan = if args.profile == GeometryProfile::OvertureBase {
-        Some(prescan_base_relations(&input, args.relation_topology).await?)
+    let relation_prescan = if args.relation_topology {
+        Some(prescan_relations(&input).await?)
     } else {
         None
     };
     let mut stats = GeometryRunStats::default();
-    if let Some(prescan) = base_prescan.as_ref() {
-        record_base_prescan_stats(&mut stats, prescan);
-    }
-    if args.dependency_report_only {
-        stats.total_micros = started.elapsed().as_micros() as u64;
-        info!("geometry dependency report complete: {stats:?}");
-        return Ok(stats);
+    if let Some(prescan) = relation_prescan.as_ref() {
+        record_relation_prescan_stats(&mut stats, prescan);
     }
     let forward_started = Instant::now();
 
@@ -690,7 +548,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         info!("mmap-rank node index path: {}", path.display());
     }
     let (created_relation_way_store, mut relation_store_cleanup) =
-        create_relation_way_store(&args, base_prescan.as_ref())?;
+        create_relation_way_store(&args, relation_prescan.as_ref())?;
     // Declare the mmap-owning store after its cleanup guard so error unwinding
     // closes mappings before attempting to remove their directory.
     let mut relation_way_store = created_relation_way_store;
@@ -698,17 +556,19 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         info!("relation-way store path: {}", store.directory().display());
     }
 
-    let common_options = |partition| GeometrySidecarOptions {
-        output: args.output.clone(),
-        partition,
-        compression: args.compression,
-        target_record_batch_bytes: args.record_batch_target_mb * BYTES_IN_MB,
-        target_file_bytes: args.file_target_mb * BYTES_IN_MB,
-        max_row_group_rows: args.max_row_group_count,
-    };
     let inline_options = |partition: OSMType| InlineGeometryOptions {
         output: args.output.clone(),
         file_stem: partition.as_str().to_string(),
+        // Only the node partition. Nodes stream straight through, so Parquet
+        // encode is what the pipeline waits on and widening it shortens the
+        // phase. Ways and relations are instead bound by random reads of the
+        // node index, where the extra concurrent encoder memory costs more in
+        // major faults than it saves.
+        column_encode_threads: if partition == OSMType::Node {
+            args.node_column_encode_threads()
+        } else {
+            1
+        },
         partition,
         compression: args.compression,
         target_record_batch_bytes: args.record_batch_target_mb * BYTES_IN_MB,
@@ -718,50 +578,17 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         object_store_buffer_bytes: 10 * BYTES_IN_MB,
         object_store_max_concurrency: 8,
     };
-    let mut node_writer = Some(match args.output_layout {
-        GeometryOutputLayout::Sidecar => GeometryOutputWriter::Sidecar(Box::new(
-            GeometrySidecarWriter::new(common_options(GeometryPartition::Node))?,
-        )),
-        GeometryOutputLayout::InlineId => GeometryOutputWriter::Inline(Box::new(
-            InlineGeometryWriter::new(inline_options(OSMType::Node))?,
-        )),
-    });
-    let mut way_writer = match args.output_layout {
-        GeometryOutputLayout::Sidecar => GeometryOutputWriter::Sidecar(Box::new(
-            GeometrySidecarWriter::new(common_options(GeometryPartition::Way))?,
-        )),
-        GeometryOutputLayout::InlineId => GeometryOutputWriter::Inline(Box::new(
-            InlineGeometryWriter::new(inline_options(OSMType::Way))?,
-        )),
-    };
-    // Relation-member lines are an observable reference artifact only in
-    // sidecar mode. Inline mode keeps them solely in the bounded local store.
-    let mut relation_way_writer = (args.output_layout == GeometryOutputLayout::Sidecar)
-        .then_some(base_prescan.as_ref())
-        .flatten()
-        .map(|_| GeometrySidecarWriter::new(common_options(GeometryPartition::RelationWay)))
-        .transpose()?;
+    let mut node_writer = Some(InlineGeometryWriter::new(inline_options(OSMType::Node))?);
+    let mut way_writer = InlineGeometryWriter::new(inline_options(OSMType::Way))?;
     let mut relation_writer = args
         .relation_topology
-        .then(|| match args.output_layout {
-            GeometryOutputLayout::Sidecar => {
-                GeometrySidecarWriter::new(common_options(GeometryPartition::Relation))
-                    .map(Box::new)
-                    .map(GeometryOutputWriter::Sidecar)
-            }
-            GeometryOutputLayout::InlineId => {
-                InlineGeometryWriter::new(inline_options(OSMType::Relation))
-                    .map(Box::new)
-                    .map(GeometryOutputWriter::Inline)
-            }
-        })
+        .then(|| InlineGeometryWriter::new(inline_options(OSMType::Relation)))
         .transpose()?;
 
     let mut saw_header = false;
     let mut phase = Phase::Nodes;
     let mut relation_dependency_cursor = 0usize;
     let mut last_way_id = None;
-    let mut prefetch_buffer: Vec<i64> = Vec::new();
     let mut resolve_refs: Vec<i64> = Vec::new();
     let mut resolved: Vec<Option<CoordinateE7>> = Vec::new();
     let mut prepared_ways: Vec<PreparedWay> = Vec::new();
@@ -769,21 +596,15 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     // sized one for the way phase, matching what the relation topology path
     // already does. Output is byte-identical at any width; this only bounds how
     // much of the machine the run takes.
-    let way_pool = if args.use_parallel_way_resolve() {
-        Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(args.get_worker_threads())
-                .thread_name(|index| format!("way-resolve-{index}"))
-                .build()
-                .map_err(|error| {
-                    OsmPbfParquetError::InvalidArgument(format!(
-                        "could not create way resolve pool: {error}"
-                    ))
-                })?,
-        )
-    } else {
-        None
-    };
+    let way_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.get_worker_threads())
+        .thread_name(|index| format!("way-resolve-{index}"))
+        .build()
+        .map_err(|error| {
+            OsmPbfParquetError::InvalidArgument(format!(
+                "could not create way resolve pool: {error}"
+            ))
+        })?;
 
     while let Some(decoded) = stream.next().await {
         let (decoded, decode_micros) = decoded?;
@@ -810,20 +631,15 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
                     &block,
                     GeometryBlockState {
                         phase: &mut phase,
-                        prefetch_way_refs: args.prefetch_way_refs,
-                        prefetch_buffer: &mut prefetch_buffer,
-                        parallel_way_resolve: args.use_parallel_way_resolve(),
                         resolve_refs: &mut resolve_refs,
                         resolved: &mut resolved,
                         prepared_ways: &mut prepared_ways,
-                        way_pool: way_pool.as_ref(),
+                        way_pool: &way_pool,
                         node_store: node_store.as_mut(),
                         node_writer: &mut node_writer,
                         way_writer: &mut way_writer,
-                        relation_way_writer: relation_way_writer.as_mut(),
                         relation_way_store: relation_way_store.as_mut(),
-                        profile: args.profile,
-                        relation_dependencies: base_prescan
+                        relation_dependencies: relation_prescan
                             .as_ref()
                             .map(|prescan| &prescan.result.dependencies),
                         relation_dependency_cursor: &mut relation_dependency_cursor,
@@ -850,9 +666,6 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
         writer.finish().await?;
     }
     way_writer.finish().await?;
-    if let Some(writer) = relation_way_writer.as_mut() {
-        writer.finish().await?;
-    }
 
     node_store.freeze()?;
     if let Some(store) = relation_way_store.as_mut() {
@@ -873,9 +686,9 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
 
     if args.relation_topology {
         let relation_started = Instant::now();
-        let prescan = base_prescan
+        let prescan = relation_prescan
             .as_ref()
-            .expect("validated relation topology has a Base prescan");
+            .expect("validated relation topology has a relation prescan");
         let store = relation_way_store
             .as_ref()
             .expect("relation topology has a relation-way store");
@@ -902,7 +715,7 @@ pub async fn geometry_sidecar_driver(args: GeometryArgs) -> OsmPbfParquetResult<
     Ok(stats)
 }
 
-fn record_base_prescan_stats(stats: &mut GeometryRunStats, prescan: &BasePrescan) {
+fn record_relation_prescan_stats(stats: &mut GeometryRunStats, prescan: &RelationPrescan) {
     let dependency_stats = prescan.result.dependencies.stats;
     stats.selected_relations = dependency_stats.roots_selected;
     stats.relation_member_occurrences = dependency_stats.direct_way_member_occurrences;
@@ -916,14 +729,14 @@ fn record_base_prescan_stats(stats: &mut GeometryRunStats, prescan: &BasePrescan
 
 fn create_relation_way_store(
     args: &GeometryArgs,
-    prescan: Option<&BasePrescan>,
+    prescan: Option<&RelationPrescan>,
 ) -> OsmPbfParquetResult<(Option<RelationWayStore>, Option<RelationStoreCleanup>)> {
     if !args.relation_topology {
         return Ok((None, None));
     }
 
     let dependencies = &prescan
-        .expect("validated relation topology has a Base prescan")
+        .expect("validated relation topology has a relation prescan")
         .result
         .dependencies;
     // Keep the store alive past the driver return so the binary can emit its
@@ -960,7 +773,7 @@ fn record_relation_way_store_stats(stats: &mut GeometryRunStats, store: &Relatio
 async fn write_relation_geometries(
     relations: &[SelectedRelation],
     store: &RelationWayStore,
-    writer: &mut GeometryOutputWriter,
+    writer: &mut InlineGeometryWriter,
     stats: &mut GeometryRunStats,
     worker_threads: usize,
 ) -> OsmPbfParquetResult<()> {
@@ -994,18 +807,11 @@ async fn write_relation_geometries(
         for (index_in_chunk, built) in built.into_iter().enumerate() {
             let relation_index = chunk_index * RELATION_TOPOLOGY_CHUNK_RELATIONS + index_in_chunk;
             record_built_relation_stats(stats, &built);
-            match writer {
-                GeometryOutputWriter::Sidecar(writer) => {
-                    writer.add(built.relation_id, built.geometry.as_deref())?;
-                }
-                GeometryOutputWriter::Inline(writer) => {
-                    let relation = &relations[relation_index];
-                    writer.add_owned(OwnedInlineRow::from_selected_relation(
-                        relation,
-                        built.geometry,
-                    )?)?;
-                }
-            }
+            let relation = &relations[relation_index];
+            writer.add_owned(OwnedInlineRow::from_selected_relation(
+                relation,
+                built.geometry,
+            )?)?;
             if relation_index % 4096 == 4095 {
                 writer.cycle().await?;
             }
@@ -1140,14 +946,7 @@ fn record_built_relation_stats(stats: &mut GeometryRunStats, built: &BuiltRelati
     }
 }
 
-fn is_overture_base_relation(relation: &Relation<'_>) -> bool {
-    is_tight_base_root_candidate(BaseElementKind::Relation, relation.tags())
-}
-
-async fn prescan_base_relations(
-    input: &GeometryInput,
-    retain_selected_relations: bool,
-) -> OsmPbfParquetResult<BasePrescan> {
+async fn prescan_relations(input: &GeometryInput) -> OsmPbfParquetResult<RelationPrescan> {
     let started = Instant::now();
     let object_size = input.object_size();
     let mut tail_window = INITIAL_RELATION_TAIL_WINDOW_BYTES.min(object_size);
@@ -1164,16 +963,16 @@ async fn prescan_base_relations(
             .saturating_add(resync_bytes)
             .saturating_add(object_size.saturating_sub(start_offset));
 
-        let result = scan_relation_range(input, start_offset, retain_selected_relations).await?;
+        let result = scan_relation_range(input, start_offset).await?;
         let reached_pre_relation_data =
             result.stream.leading_nodes > 0 || result.stream.leading_ways > 0;
         if start_offset == 0 || reached_pre_relation_data {
             info!(
-                "Base relation prescan complete from byte {start_offset}: {} selected roots, {} unique member ways, depth 0",
+                "relation prescan complete from byte {start_offset}: {} selected roots, {} unique member ways, depth 0",
                 result.dependencies.stats.roots_selected,
                 result.dependencies.stats.unique_way_dependencies
             );
-            return Ok(BasePrescan {
+            return Ok(RelationPrescan {
                 result,
                 start_offset,
                 bytes_read,
@@ -1197,14 +996,8 @@ async fn prescan_base_relations(
 async fn scan_relation_range(
     input: &GeometryInput,
     start_offset: u64,
-    retain_selected_relations: bool,
 ) -> OsmPbfParquetResult<RelationPrescanResult> {
-    let predicate = is_overture_base_relation as for<'a> fn(&Relation<'a>) -> bool;
-    let mut prescan = if retain_selected_relations {
-        RelationTailPrescan::new(predicate)
-    } else {
-        RelationTailPrescan::dependencies_only(predicate)
-    };
+    let mut prescan = RelationTailPrescan::new(is_boundary_or_multipolygon);
 
     if start_offset != 0 {
         let reader = input.reader().await?;
@@ -1238,83 +1031,6 @@ async fn scan_relation_range(
     prescan.finish()
 }
 
-async fn node_index_report(
-    args: &GeometryArgs,
-    input: &GeometryInput,
-    started: Instant,
-) -> OsmPbfParquetResult<GeometryRunStats> {
-    let reader = input.reader().await?;
-    let mut blob_reader = AsyncBlobReader::new(reader);
-    let stream = blob_reader.stream();
-    futures_util::pin_mut!(stream);
-    let mut node_store = create_node_store(args)?;
-    if let Some(path) = node_store.backing_path() {
-        info!("mmap-rank node index path: {}", path.display());
-    }
-    let mut stats = GeometryRunStats::default();
-    let mut saw_header = false;
-    let mut reached_way = false;
-
-    'blobs: while let Some(blob) = stream.next().await {
-        let blob = blob.map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?;
-        stats.blobs += 1;
-        match blob
-            .decode()
-            .map_err(|error| OsmPbfParquetError::BlobDecode(error.to_string()))?
-        {
-            BlobDecode::OsmHeader(header) => {
-                if saw_header {
-                    return Err(OsmPbfParquetError::InvalidArgument(
-                        "input contains more than one OSM header".to_string(),
-                    ));
-                }
-                saw_header = true;
-                require_type_sorted(&header)?;
-            }
-            BlobDecode::OsmData(block) => {
-                if !saw_header {
-                    return Err(OsmPbfParquetError::InvalidArgument(
-                        "OSM data appeared before its header".to_string(),
-                    ));
-                }
-                for element in block.elements() {
-                    match element {
-                        Element::Node(node) => {
-                            index_node(node.id(), node.lon(), node.lat(), node_store.as_mut())?;
-                            stats.nodes += 1;
-                        }
-                        Element::DenseNode(node) => {
-                            index_node(node.id(), node.lon(), node.lat(), node_store.as_mut())?;
-                            stats.nodes += 1;
-                        }
-                        Element::Way(_) => {
-                            reached_way = true;
-                            break 'blobs;
-                        }
-                        Element::Relation(_) => break 'blobs,
-                    }
-                }
-            }
-            BlobDecode::Unknown(kind) => {
-                return Err(OsmPbfParquetError::UnknownBlobType(kind.to_string()));
-            }
-        }
-    }
-    if !saw_header {
-        return Err(OsmPbfParquetError::InvalidArgument(
-            "input ended without an OSM header".to_string(),
-        ));
-    }
-    node_store.freeze()?;
-    stats.node_phase_micros = started.elapsed().as_micros() as u64;
-    stats.total_micros = stats.node_phase_micros;
-    stats.stopped_at_ways = reached_way;
-    record_node_index_stats(&mut stats, node_store.as_ref());
-    info!("node index report complete: {stats:?}");
-    defer_node_index_cleanup(&mut stats, node_store.as_mut());
-    Ok(stats)
-}
-
 fn require_type_sorted(header: &osmpbf::HeaderBlock) -> OsmPbfParquetResult<()> {
     let sorted = header
         .required_features()
@@ -1323,7 +1039,7 @@ fn require_type_sorted(header: &osmpbf::HeaderBlock) -> OsmPbfParquetResult<()> 
         .any(|feature| &**feature == "Sort.Type_then_ID");
     if !sorted {
         return Err(OsmPbfParquetError::InvalidArgument(
-            "geometry sidecar generation requires a PBF advertising Sort.Type_then_ID; sort the input or use a future two-pass backend"
+            "geometry generation requires a PBF advertising Sort.Type_then_ID; sort the input or use a future two-pass backend"
                 .to_string(),
         ));
     }
@@ -1343,18 +1059,6 @@ fn record_node_index_stats(stats: &mut GeometryRunStats, store: &dyn NodeLocatio
 
 fn defer_node_index_cleanup(stats: &mut GeometryRunStats, store: &mut dyn NodeLocationStore) {
     stats.node_index_cleanup = store.defer_cleanup().map(|path| NodeIndexCleanup { path });
-}
-
-fn index_node(
-    id: i64,
-    lon: f64,
-    lat: f64,
-    store: &mut dyn NodeLocationStore,
-) -> OsmPbfParquetResult<()> {
-    if let Some(coordinate) = CoordinateE7::from_degrees(lon, lat) {
-        store.insert(id, coordinate)?;
-    }
-    Ok(())
 }
 
 fn create_node_store(args: &GeometryArgs) -> OsmPbfParquetResult<Box<dyn NodeLocationStore>> {
@@ -1412,9 +1116,6 @@ async fn process_geometry_block(
 ) -> OsmPbfParquetResult<bool> {
     let GeometryBlockState {
         phase,
-        prefetch_way_refs,
-        prefetch_buffer,
-        parallel_way_resolve,
         resolve_refs,
         resolved,
         prepared_ways,
@@ -1422,44 +1123,24 @@ async fn process_geometry_block(
         node_store,
         node_writer,
         way_writer,
-        mut relation_way_writer,
         mut relation_way_store,
-        profile,
         relation_dependencies,
         relation_dependency_cursor,
         last_way_id,
         stats,
         started,
     } = state;
-    // Warm this block's coordinate pages in ascending node order. Purely a
-    // prefetch: every result is discarded and the resolution loop below is
-    // untouched, so output cannot change. Skipped on the transition block,
-    // where the index is not frozen yet and lookups would return nothing.
-    if prefetch_way_refs && *phase == Phase::Ways {
-        prefetch_buffer.clear();
-        for element in block.elements() {
-            if let Element::Way(way) = element {
-                prefetch_buffer.extend(way.refs());
-            }
-        }
-        prefetch_buffer.sort_unstable();
-        prefetch_buffer.dedup();
-        node_store.prefetch(prefetch_buffer);
-        stats.prefetched_refs += prefetch_buffer.len() as u64;
-    }
 
     // Resolve the whole block's refs across cores. The index is frozen and
     // `get` is `&self`, so these lookups are independent; each one that misses
     // is its own outstanding read, which is how the queue depth rises. Results
     // are written positionally, so this is order-preserving and the sequential
-    // loop below consumes them by offset. Filtered ways are resolved too --
-    // their refs still occupy slots so the offsets stay aligned -- which is
-    // free under the Complete profile and wasted work under a filtering one.
-    // Decided once, here, and never re-read from `phase`: the transition block
+    // loop below consumes them by offset. Decided once, here, and never re-read
+    // from `phase`: the transition block
     // enters with phase Nodes and flips to Ways partway through its own element
     // loop, so testing the phase again below would consume a buffer this pass
     // never filled.
-    let block_was_resolved = parallel_way_resolve && *phase == Phase::Ways;
+    let block_was_resolved = *phase == Phase::Ways;
     if block_was_resolved {
         resolve_refs.clear();
         prepared_ways.clear();
@@ -1481,8 +1162,6 @@ async fn process_geometry_block(
                 prepared_ways.push(PreparedWay {
                     refs_start: start,
                     refs_len: resolve_refs.len() - start,
-                    emit_root: profile == GeometryProfile::Complete
-                        || is_tight_base_root_candidate(BaseElementKind::Way, way.tags()),
                     emit_relation_input,
                     missing: 0,
                     points: Vec::new(),
@@ -1493,111 +1172,78 @@ async fn process_geometry_block(
         resolved.clear();
         resolved.resize(resolve_refs.len(), None);
         let store: &dyn NodeLocationStore = &*node_store;
-        let pool = way_pool.expect("way pool is built whenever parallel resolve is enabled");
+        let pool = way_pool;
         // Both fan-outs share one `install` so the block makes a single
         // transition onto the pool rather than two.
         pool.install(|| {
-        resolve_refs
-            .par_iter()
-            .zip(resolved.par_iter_mut())
-            .for_each(|(&node_id, slot)| {
-                *slot = store.get(node_id);
-            });
+            resolve_refs
+                .par_iter()
+                .zip(resolved.par_iter_mut())
+                .for_each(|(&node_id, slot)| {
+                    *slot = store.get(node_id);
+                });
 
-        // Second fan-out, this time one task per way rather than one per ref, so
-        // WKB serialization, the polygonal tag scan, the winding shoelace, and
-        // the bounds pass all come off the ordered loop too. Indexed by
-        // construction, so element order is untouched.
-        let ways: Vec<_> = block
-            .elements()
-            .filter_map(|element| match element {
-                Element::Way(way) => Some(way),
-                _ => None,
-            })
-            .collect();
-        prepared_ways
-            .par_iter_mut()
-            .zip(ways.par_iter())
-            .for_each(|(prepared, way)| {
-                if !prepared.emit_root && !prepared.emit_relation_input {
-                    return;
-                }
-                let slice =
-                    &resolved[prepared.refs_start..prepared.refs_start + prepared.refs_len];
-                prepared.missing = slice.iter().filter(|slot| slot.is_none()).count() as u64;
-                let points = resolve_way_coordinates(slice.iter().copied());
-                // Root encoding consumes the points and may reverse them to
-                // force CCW winding, so only clone when the relation path also
-                // needs an unmutated copy.
-                match (prepared.emit_root, prepared.emit_relation_input) {
-                    (true, true) => {
+            // Second fan-out, this time one task per way rather than one per ref, so
+            // WKB serialization, the polygonal tag scan, the winding shoelace, and
+            // the bounds pass all come off the ordered loop too. Indexed by
+            // construction, so element order is untouched.
+            let ways: Vec<_> = block
+                .elements()
+                .filter_map(|element| match element {
+                    Element::Way(way) => Some(way),
+                    _ => None,
+                })
+                .collect();
+            prepared_ways
+                .par_iter_mut()
+                .zip(ways.par_iter())
+                .for_each(|(prepared, way)| {
+                    let slice =
+                        &resolved[prepared.refs_start..prepared.refs_start + prepared.refs_len];
+                    prepared.missing = slice.iter().filter(|slot| slot.is_none()).count() as u64;
+                    let points = resolve_way_coordinates(slice.iter().copied());
+                    // Root encoding consumes the points and may reverse them to
+                    // force CCW winding, so only clone when the relation path also
+                    // needs an unmutated copy.
+                    if prepared.emit_relation_input {
                         prepared.root_geometry =
                             encode_resolved_way_wkb(points.clone(), way.tags());
                         prepared.points = points;
-                    }
-                    (true, false) => {
+                    } else {
                         prepared.root_geometry = encode_resolved_way_wkb(points, way.tags());
                     }
-                    (false, _) => prepared.points = points,
-                }
-            });
+                });
         });
     }
     // Ordinal of the current way within `prepared_ways`. Advances for every way
-    // seen, emitted or not, so it stays aligned with element order.
+    // seen so it stays aligned with element order.
     let mut resolve_cursor = 0usize;
 
     for element in block.elements() {
         match element {
             Element::Node(node) => {
                 require_node_phase(*phase, node.id())?;
-                let emit = profile == GeometryProfile::Complete
-                    || is_tight_base_root_candidate(BaseElementKind::Node, node.tags());
-                let wkb = prepare_node(node.id(), node.lon(), node.lat(), emit, node_store, stats)?;
-                if emit {
-                    let writer = node_writer
-                        .as_mut()
-                        .expect("node writer remains open during node phase");
-                    match writer {
-                        GeometryOutputWriter::Sidecar(writer) => {
-                            writer.add_parsed(
-                                node.id(),
-                                wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
-                                wkb.as_ref().map(|(_, digest)| *digest),
-                            )?;
-                        }
-                        GeometryOutputWriter::Inline(writer) => writer.add_node(
-                            &node,
-                            wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
-                            wkb.as_ref().map(|(_, digest)| *digest),
-                        )?,
-                    }
-                }
+                let wkb = prepare_node(node.id(), node.lon(), node.lat(), node_store, stats)?;
+                node_writer
+                    .as_mut()
+                    .expect("node writer remains open during node phase")
+                    .add_node(
+                        &node,
+                        wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                        wkb.as_ref().map(|(_, digest)| *digest),
+                    )?;
             }
             Element::DenseNode(node) => {
                 require_node_phase(*phase, node.id())?;
-                let emit = profile == GeometryProfile::Complete
-                    || is_tight_base_root_candidate(BaseElementKind::Node, node.tags());
-                let wkb = prepare_node(node.id(), node.lon(), node.lat(), emit, node_store, stats)?;
-                if emit {
-                    let writer = node_writer
-                        .as_mut()
-                        .expect("node writer remains open during node phase");
-                    match writer {
-                        GeometryOutputWriter::Sidecar(writer) => {
-                            writer.add_parsed(
-                                node.id(),
-                                wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
-                                wkb.as_ref().map(|(_, digest)| *digest),
-                            )?;
-                        }
-                        GeometryOutputWriter::Inline(writer) => writer.add_dense_node(
-                            &node,
-                            wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
-                            wkb.as_ref().map(|(_, digest)| *digest),
-                        )?,
-                    }
-                }
+                let wkb = prepare_node(node.id(), node.lon(), node.lat(), node_store, stats)?;
+                node_writer
+                    .as_mut()
+                    .expect("node writer remains open during node phase")
+                    .add_dense_node(
+                        &node,
+                        wkb.as_ref().map(|(wkb, _)| wkb.as_slice()),
+                        wkb.as_ref().map(|(_, digest)| *digest),
+                    )?;
             }
             Element::Way(way) => {
                 if last_way_id.is_some_and(|previous| way.id() <= previous) {
@@ -1627,31 +1273,23 @@ async fn process_geometry_block(
                 // The prepared entry, when the parallel pass ran, already holds
                 // this way's dependency decision, resolved points, and encoded
                 // root geometry. Its ordinal advances for every way so it stays
-                // aligned with element order, filtered ways included.
+                // aligned with element order.
                 let prepared = block_was_resolved.then(|| {
                     let index = resolve_cursor;
                     resolve_cursor += 1;
                     &mut prepared_ways[index]
                 });
 
-                let (emit_root, emit_relation_input) = match prepared.as_ref() {
-                    Some(prepared) => (prepared.emit_root, prepared.emit_relation_input),
-                    None => (
-                        profile == GeometryProfile::Complete
-                            || is_tight_base_root_candidate(BaseElementKind::Way, way.tags()),
-                        relation_dependencies.is_some_and(|dependencies| {
-                            take_sorted_dependency(
-                                &dependencies.required_way_ids,
-                                relation_dependency_cursor,
-                                way.id(),
-                            )
-                        }),
-                    ),
+                let emit_relation_input = match prepared.as_ref() {
+                    Some(prepared) => prepared.emit_relation_input,
+                    None => relation_dependencies.is_some_and(|dependencies| {
+                        take_sorted_dependency(
+                            &dependencies.required_way_ids,
+                            relation_dependency_cursor,
+                            way.id(),
+                        )
+                    }),
                 };
-                if !emit_root && !emit_relation_input {
-                    stats.filtered_ways += 1;
-                    continue;
-                }
 
                 stats.way_refs += way.refs().len() as u64;
                 let (points, prepared_root) = match prepared {
@@ -1676,9 +1314,8 @@ async fn process_geometry_block(
                 };
 
                 if emit_relation_input {
-                    // The store keeps packed coordinates, not WKB, and inline
-                    // layouts publish no relation_way partition. Encoding is
-                    // therefore deferred to the one layout that writes it.
+                    // Relation-member linework is an internal packed-coordinate
+                    // store, never a published partition.
                     let publishable = relation_way_linestring_is_publishable(&points);
                     if let Some(store) = relation_way_store.as_deref_mut() {
                         let input = if publishable {
@@ -1692,62 +1329,31 @@ async fn process_geometry_block(
                     if !publishable {
                         stats.null_relation_member_ways += 1;
                     }
-                    if let Some(writer) = relation_way_writer.as_deref_mut() {
-                        let geometry = encode_relation_way_linestring_wkb(&points);
-                        writer.add_parsed(
-                            way.id(),
-                            geometry.as_ref().map(|it| it.wkb.as_slice()),
-                            geometry.as_ref().map(EncodedWayGeometry::digest),
-                        )?;
-                    }
                 }
 
-                if emit_root {
-                    let geometry = match prepared_root {
-                        Some(geometry) => geometry,
-                        None => encode_resolved_way_wkb(points, way.tags()),
-                    };
-                    stats.emitted_ways += 1;
-                    match geometry {
-                        Some(geometry) => {
-                            match geometry.geometry_type {
-                                WayGeometryType::LineString => stats.line_strings += 1,
-                                WayGeometryType::Polygon => stats.polygons += 1,
-                            }
-                            match way_writer {
-                                GeometryOutputWriter::Sidecar(writer) => {
-                                    writer.add_parsed(
-                                        way.id(),
-                                        Some(&geometry.wkb),
-                                        Some(geometry.digest()),
-                                    )?;
-                                }
-                                GeometryOutputWriter::Inline(writer) => {
-                                    writer.add_way(
-                                        &way,
-                                        Some(&geometry.wkb),
-                                        Some(geometry.digest()),
-                                    )?;
-                                }
-                            }
+                let geometry = match prepared_root {
+                    Some(geometry) => geometry,
+                    None => encode_resolved_way_wkb(points, way.tags()),
+                };
+                stats.emitted_ways += 1;
+                match geometry {
+                    Some(geometry) => {
+                        match geometry.geometry_type {
+                            WayGeometryType::LineString => stats.line_strings += 1,
+                            WayGeometryType::Polygon => stats.polygons += 1,
                         }
-                        None => {
-                            stats.null_ways += 1;
-                            match way_writer {
-                                GeometryOutputWriter::Sidecar(writer) => {
-                                    writer.add_parsed(way.id(), None, None)?;
-                                }
-                                GeometryOutputWriter::Inline(writer) => {
-                                    writer.add_way(&way, None, None)?;
-                                }
-                            }
-                        }
+                        way_writer.add_way(&way, Some(&geometry.wkb), Some(geometry.digest()))?;
+                    }
+                    None => {
+                        stats.null_ways += 1;
+                        way_writer.add_way(&way, None, None)?;
                     }
                 }
             }
             Element::Relation(_) => {
                 // The sorted-input precondition makes every remaining element
-                // a relation, which is outside this nodes+ways milestone.
+                // a relation. The optional region-scale topology phase owns
+                // those rows from the retained tail prescan.
                 return Ok(true);
             }
         }
@@ -1757,9 +1363,6 @@ async fn process_geometry_block(
         writer.cycle().await?;
     }
     way_writer.cycle().await?;
-    if let Some(writer) = relation_way_writer {
-        writer.cycle().await?;
-    }
     Ok(false)
 }
 
@@ -1790,7 +1393,6 @@ fn prepare_node(
     id: i64,
     lon: f64,
     lat: f64,
-    emit: bool,
     store: &mut dyn NodeLocationStore,
     stats: &mut GeometryRunStats,
 ) -> OsmPbfParquetResult<Option<([u8; 21], ParsedGeometry)>> {
@@ -1799,20 +1401,15 @@ fn prepare_node(
         store.insert(id, coordinate)?;
     }
     stats.nodes += 1;
-    if emit {
-        let wkb = coordinate.map(|coordinate| {
-            (
-                encode_coordinate_point_wkb(coordinate),
-                point_digest(coordinate),
-            )
-        });
-        stats.emitted_nodes += 1;
-        stats.null_nodes += u64::from(wkb.is_none());
-        Ok(wkb)
-    } else {
-        stats.filtered_nodes += 1;
-        Ok(None)
-    }
+    let wkb = coordinate.map(|coordinate| {
+        (
+            encode_coordinate_point_wkb(coordinate),
+            point_digest(coordinate),
+        )
+    });
+    stats.emitted_nodes += 1;
+    stats.null_nodes += u64::from(wkb.is_none());
+    Ok(wkb)
 }
 
 async fn ensure_output_empty(output: &str) -> OsmPbfParquetResult<()> {

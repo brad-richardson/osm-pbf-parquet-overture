@@ -1,4 +1,4 @@
-//! End-to-end contract checks for the dedicated geometry-sidecar binary.
+//! End-to-end contract checks for the dedicated inline geometry binary.
 
 mod common;
 
@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arrow_array::{Array, BinaryArray, Int64Array, ListArray};
-use osm_pbf_parquet::node_location::NodeLocationStore;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn output_dir(label: &str) -> PathBuf {
@@ -21,17 +20,11 @@ fn output_dir(label: &str) -> PathBuf {
 }
 
 fn run(input: &Path, output: &Path) -> std::process::ExitStatus {
-    run_profile(input, output, "complete")
-}
-
-fn run_profile(input: &Path, output: &Path, profile: &str) -> std::process::ExitStatus {
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
         .arg("--input")
         .arg(input)
         .arg("--output")
         .arg(output)
-        .arg("--profile")
-        .arg(profile)
         .arg("--worker-threads")
         .arg("2")
         .arg("--node-memory-mb")
@@ -40,39 +33,12 @@ fn run_profile(input: &Path, output: &Path, profile: &str) -> std::process::Exit
         .expect("failed to run geometry binary")
 }
 
-fn run_inline(input: &Path, output: &Path, layout: &str) -> std::process::ExitStatus {
-    Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
-        .arg("--input")
-        .arg(input)
-        .arg("--output")
-        .arg(output)
-        .arg("--output-layout")
-        .arg(layout)
-        .arg("--worker-threads")
-        .arg("2")
-        .arg("--node-memory-mb")
-        .arg("1")
-        .status()
-        .expect("failed to run inline geometry binary")
-}
-
 fn run_relation_topology(
     input: &Path,
     output: &Path,
     scratch: &Path,
     telemetry: &Path,
     worker_threads: usize,
-) -> std::process::ExitStatus {
-    run_relation_topology_layout(input, output, scratch, telemetry, worker_threads, "sidecar")
-}
-
-fn run_relation_topology_layout(
-    input: &Path,
-    output: &Path,
-    scratch: &Path,
-    telemetry: &Path,
-    worker_threads: usize,
-    layout: &str,
 ) -> std::process::ExitStatus {
     std::fs::create_dir_all(scratch).expect("failed to create relation scratch parent");
     if telemetry.exists() {
@@ -86,10 +52,6 @@ fn run_relation_topology_layout(
         .arg(input)
         .arg("--output")
         .arg(output)
-        .arg("--output-layout")
-        .arg(layout)
-        .arg("--profile")
-        .arg("overture-base")
         .arg("--relation-topology")
         .arg("--relation-scratch-dir")
         .arg(scratch)
@@ -106,13 +68,7 @@ fn run_relation_topology_layout(
         .expect("failed to run relation topology")
 }
 
-fn run_mmap_rank(
-    input: &Path,
-    output: &Path,
-    scratch: &Path,
-    report_only: bool,
-    keep: bool,
-) -> std::process::ExitStatus {
+fn run_mmap_rank(input: &Path, output: &Path, scratch: &Path) -> std::process::ExitStatus {
     std::fs::create_dir_all(scratch).expect("failed to create mmap scratch parent");
     let mut command = Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"));
     command
@@ -128,12 +84,6 @@ fn run_mmap_rank(
         .arg(scratch)
         .arg("--node-scratch-limit-gb")
         .arg("1");
-    if report_only {
-        command.arg("--node-index-report-only");
-    }
-    if keep {
-        command.arg("--keep-node-index");
-    }
     command
         .status()
         .expect("failed to run mmap-rank geometry binary")
@@ -186,7 +136,7 @@ fn wkb_type(wkb: &[u8]) -> u32 {
 }
 
 #[test]
-fn sorted_nodes_and_ways_stream_to_the_sidecar_and_relations_stop_the_reader() {
+fn sorted_nodes_and_ways_stream_inline_and_relations_stop_the_reader() {
     let input = common::write_geometry_pbf("geometry-pipeline-input");
     let output = output_dir("geometry-pipeline-output");
     assert!(run(&input, &output).success());
@@ -218,15 +168,24 @@ fn sorted_nodes_and_ways_stream_to_the_sidecar_and_relations_stop_the_reader() {
 }
 
 #[test]
-fn inline_id_preserves_raw_rows_and_exact_sidecar_geometry() {
+fn inline_output_preserves_raw_rows_and_geometry() {
     let input = common::write_geometry_pbf("geometry-inline-id-input");
-    let sidecar = output_dir("geometry-inline-id-sidecar");
     let inline = output_dir("geometry-inline-id-output");
-    assert!(run(&input, &sidecar).success());
-    assert!(run_inline(&input, &inline, "inline-id").success());
-
-    assert_eq!(rows(&inline, "node"), rows(&sidecar, "node"));
-    assert_eq!(rows(&inline, "way"), rows(&sidecar, "way"));
+    assert!(run(&input, &inline).success());
+    assert_eq!(
+        rows(&inline, "node")
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        rows(&inline, "way")
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [10, 11]
+    );
 
     let path = std::fs::read_dir(inline.join("type=way"))
         .expect("missing inline way partition")
@@ -274,39 +233,7 @@ fn input_without_an_explicit_sort_contract_is_rejected() {
 }
 
 #[test]
-fn overture_base_profile_separates_public_roots_from_relation_way_inputs() {
-    let input = common::write_geometry_pbf("geometry-base-profile-input");
-    let output = output_dir("geometry-base-profile-output");
-    assert!(run_profile(&input, &output, "overture-base").success());
-
-    // The synthetic nodes are untagged: they remain in the coordinate index
-    // for selected ways but do not become Point rows in the Base sidecar.
-    assert!(!output.join("type=node").exists());
-
-    let way_rows = rows(&output, "way");
-    assert_eq!(way_rows.len(), 1);
-    assert_eq!(way_rows[0].0, 11);
-    assert_eq!(wkb_type(way_rows[0].1.as_deref().expect("null way")), 3);
-
-    // Relation 20 selects untagged way 10 as a dependency. It is deliberately
-    // a raw LineString, while lowercase subarea way 11 is excluded here.
-    let relation_way_rows = rows(&output, "relation_way");
-    assert_eq!(relation_way_rows.len(), 1);
-    assert_eq!(relation_way_rows[0].0, 10);
-    assert_eq!(
-        wkb_type(
-            relation_way_rows[0]
-                .1
-                .as_deref()
-                .expect("null relation way")
-        ),
-        2
-    );
-    assert!(!output.join("type=relation").exists());
-}
-
-#[test]
-fn base_relation_topology_emits_valid_and_null_rows() {
+fn relation_topology_emits_valid_and_null_inline_rows() {
     let input = common::write_relation_topology_pbf("geometry-relation-topology-input");
     let output = output_dir("geometry-relation-topology-output");
     let scratch = output_dir("geometry-relation-topology-scratch");
@@ -333,12 +260,9 @@ fn base_relation_topology_emits_valid_and_null_rows() {
         "dangling relation must retain its row with null geometry"
     );
 
-    assert_eq!(
-        rows(&output, "relation_way")
-            .iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>(),
-        [10, 11, 12, 13]
+    assert!(
+        !output.join("type=relation_way").exists(),
+        "relation-member scratch leaked into the published dataset"
     );
     assert!(scratch.exists(), "relation scratch parent was removed");
     assert_eq!(
@@ -377,28 +301,7 @@ fn base_relation_topology_emits_valid_and_null_rows() {
         std::fs::read_to_string(parallel_telemetry).expect("missing parallel topology telemetry");
     assert!(parallel_telemetry.contains("\"topology_workers\": 4"));
 
-    let inline_output = output_dir("geometry-relation-topology-inline-output");
-    let inline_scratch = output_dir("geometry-relation-topology-inline-scratch");
-    let inline_telemetry = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("geometry-relation-topology-inline-phases.json");
-    assert!(
-        run_relation_topology_layout(
-            &input,
-            &inline_output,
-            &inline_scratch,
-            &inline_telemetry,
-            1,
-            "inline-id",
-        )
-        .success()
-    );
-    assert_eq!(rows(&inline_output, "relation"), relation_rows);
-    assert!(
-        !inline_output.join("type=relation_way").exists(),
-        "inline layout published a temporary relation-way sidecar"
-    );
-
-    let relation_path = std::fs::read_dir(inline_output.join("type=relation"))
+    let relation_path = std::fs::read_dir(output.join("type=relation"))
         .expect("missing inline relation partition")
         .next()
         .expect("missing inline relation file")
@@ -429,7 +332,7 @@ fn mmap_rank_backend_builds_the_same_geometry_and_cleans_only_its_child() {
     let input = common::write_geometry_pbf("geometry-mmap-input");
     let output = output_dir("geometry-mmap-output");
     let scratch = output_dir("geometry-mmap-scratch");
-    assert!(run_mmap_rank(&input, &output, &scratch, false, false).success());
+    assert!(run_mmap_rank(&input, &output, &scratch).success());
 
     assert_eq!(rows(&output, "node").len(), 4);
     assert_eq!(
@@ -445,30 +348,6 @@ fn mmap_rank_backend_builds_the_same_geometry_and_cleans_only_its_child() {
         0,
         "delete-on-drop left its unique run child"
     );
-}
-
-#[test]
-fn node_index_report_only_keeps_a_reopenable_index_and_writes_no_geometry() {
-    let input = common::write_geometry_pbf("geometry-index-report-input");
-    let output = output_dir("geometry-index-report-output");
-    let scratch = output_dir("geometry-index-report-scratch");
-    assert!(run_mmap_rank(&input, &output, &scratch, true, true).success());
-    assert!(!output.exists(), "index report created geometry output");
-
-    let children: Vec<_> = std::fs::read_dir(&scratch)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(children.len(), 1);
-    assert!(children[0].join("COMPLETE").is_file());
-    let reopened =
-        osm_pbf_parquet::mmap_rank_node_location::MmapRankNodeLocationStore::open_frozen(
-            &children[0],
-        )
-        .unwrap();
-    assert_eq!(reopened.stats().entries, 4);
-    drop(reopened);
-    std::fs::remove_dir_all(&scratch).unwrap();
 }
 
 /// Every output file's bytes, keyed by path relative to the output root.
@@ -534,13 +413,11 @@ fn assert_same_bytes(left: &Path, right: &Path, what: &str) {
 struct ConcurrencyConfig {
     decode_concurrency: usize,
     worker_threads: usize,
-    parallel_way_resolve: bool,
 }
 
 fn run_with_decode_concurrency(
     input: &Path,
     output: &Path,
-    layout: &str,
     config: ConcurrencyConfig,
 ) -> std::process::ExitStatus {
     Command::new(env!("CARGO_BIN_EXE_osm-pbf-geometry"))
@@ -548,8 +425,6 @@ fn run_with_decode_concurrency(
         .arg(input)
         .arg("--output")
         .arg(output)
-        .arg("--output-layout")
-        .arg(layout)
         .arg("--decode-concurrency")
         .arg(config.decode_concurrency.to_string())
         // Force batch and file rotation on a fixture small enough to run in a
@@ -566,11 +441,6 @@ fn run_with_decode_concurrency(
         .arg("50000")
         .arg("--worker-threads")
         .arg(config.worker_threads.to_string())
-        .args(if config.parallel_way_resolve {
-            [].as_slice()
-        } else {
-            ["--no-parallel-way-resolve"].as_slice()
-        })
         .arg("--node-memory-mb")
         .arg("64")
         .status()
@@ -580,59 +450,48 @@ fn run_with_decode_concurrency(
 #[test]
 fn output_bytes_do_not_depend_on_concurrency() {
     let input = common::write_large_geometry_pbf("geometry-determinism-input", 12, 40_000);
-    // The strictly sequential point is the reference every other point must
-    // reproduce. The rest vary decode concurrency, the way-phase pool width, and
-    // whether the way fan-out runs at all -- the last of which had no coverage
-    // here at all, despite being the most intricate concurrency in the tree.
+    // One worker makes Parquet column encoding serial. Wider variants exercise
+    // the bounded node-column fan-out as well as decode and way-pool scheduling.
+    // The fixture forces both row-group boundaries and file rotation, so this is
+    // a direct byte-parity test of the custom writer against its serial path.
     let reference_config = ConcurrencyConfig {
         decode_concurrency: 1,
         worker_threads: 1,
-        parallel_way_resolve: false,
     };
     let variants = [
         ConcurrencyConfig {
             decode_concurrency: 8,
             worker_threads: 4,
-            parallel_way_resolve: false,
         },
         ConcurrencyConfig {
             decode_concurrency: 1,
-            worker_threads: 1,
-            parallel_way_resolve: true,
-        },
-        ConcurrencyConfig {
-            decode_concurrency: 8,
             worker_threads: 4,
-            parallel_way_resolve: true,
         },
         ConcurrencyConfig {
             decode_concurrency: 3,
             worker_threads: 7,
-            parallel_way_resolve: true,
         },
     ];
 
-    for layout in ["sidecar", "inline-id"] {
-        let reference = output_dir(&format!("geometry-determinism-{layout}-reference"));
-        assert!(run_with_decode_concurrency(&input, &reference, layout, reference_config).success());
+    let reference = output_dir("geometry-determinism-reference");
+    assert!(run_with_decode_concurrency(&input, &reference, reference_config).success());
 
-        let node_files = output_bytes(&reference)
-            .into_iter()
-            .filter(|(name, _)| name.contains("type=node"))
-            .count();
+    let node_files = output_bytes(&reference)
+        .into_iter()
+        .filter(|(name, _)| name.contains("type=node"))
+        .count();
+    assert!(
+        node_files > 1,
+        "fixture produced {node_files} node file(s); it must rotate for this test to mean anything"
+    );
+
+    for (index, config) in variants.iter().enumerate() {
+        let variant = output_dir(&format!("geometry-determinism-variant-{index}"));
         assert!(
-            node_files > 1,
-            "{layout}: fixture produced {node_files} node file(s); it must rotate for this test to mean anything"
+            run_with_decode_concurrency(&input, &variant, *config).success(),
+            "{config:?} failed to run"
         );
-
-        for (index, config) in variants.iter().enumerate() {
-            let variant = output_dir(&format!("geometry-determinism-{layout}-variant-{index}"));
-            assert!(
-                run_with_decode_concurrency(&input, &variant, layout, *config).success(),
-                "{layout}: {config:?} failed to run"
-            );
-            assert_same_bytes(&reference, &variant, &format!("{layout} {config:?}"));
-        }
+        assert_same_bytes(&reference, &variant, &format!("{config:?}"));
     }
 }
 

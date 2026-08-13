@@ -3,10 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["duckdb==1.5.5", "numpy==2.4.2", "pyarrow==25.0.0"]
 # ///
-"""Compare nullable Polygon/MultiPolygon GeoParquet relation sidecars.
+"""Compare nullable Polygon/MultiPolygon GeoParquet relation geometry.
 
-Both roots must contain ``type=relation/*.parquet`` files with exactly an
-int64 ``id`` and binary-WKB ``geometry`` column.  Exact top-level geometry
+Both roots must contain ``type=relation/*.parquet`` files. The reference has
+exactly an int64 ``id`` and binary-WKB ``geometry`` column; the candidate may
+also carry the production inline raw columns. Exact top-level geometry
 type and topological equality are correctness gates.  Component/ring/point
 counts and normalized/reserialized WKB are diagnostics because valid relation
 builders can legitimately order equivalent rings and components differently.
@@ -442,10 +443,17 @@ def inspect_metadata(
             continue
 
         rows += parquet_metadata.num_rows
-        if schema.names != ["id", "geometry"]:
+        exact_sidecar = schema.names == ["id", "geometry"]
+        has_projection = "id" in schema.names and "geometry" in schema.names
+        if label == "reference" and not exact_sidecar:
             errors.append(
                 f"{label}/relation: physical columns are {schema.names!r}, "
                 f"expected exactly ['id', 'geometry'], in {path.name}"
+            )
+        elif not has_projection:
+            errors.append(
+                f"{label}/relation: physical columns are {schema.names!r}, "
+                f"expected at least id and geometry, in {path.name}"
             )
         else:
             if not pa.types.is_int64(schema.field("id").type):
@@ -454,10 +462,16 @@ def inspect_metadata(
                     f"{schema.field('id').type}, expected int64, in {path.name}"
                 )
             geometry_arrow_type = schema.field("geometry").type
-            geometry_index = schema.get_field_index("geometry")
-            geometry_physical_type = parquet_metadata.schema.column(
-                geometry_index
-            ).physical_type
+            geometry_columns = [
+                parquet_metadata.schema.column(index)
+                for index in range(parquet_metadata.num_columns)
+                if parquet_metadata.schema.column(index).path == "geometry"
+            ]
+            geometry_physical_type = (
+                geometry_columns[0].physical_type
+                if len(geometry_columns) == 1
+                else "MISSING_OR_AMBIGUOUS"
+            )
             if (
                 not is_wkb_binary_arrow_type(geometry_arrow_type)
                 or geometry_physical_type != "BYTE_ARRAY"
