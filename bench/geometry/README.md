@@ -692,9 +692,11 @@ read-optimized product but never the default write path, and it has since been
 removed from the tool as out of scope. The 64-lane direct-object-store design
 was rejected outright.
 
-The same run also measured two non-apples-to-apples reference lanes. QuackOSM
-0.18.1 at commit `70220ab` emitted its normal tagged-feature product: 43,482,364
-rows in 309.46 seconds, using 1,972.36 CPU-seconds and 16.98 GiB RSS. Its one
+The same run also measured two non-apples-to-apples reference lanes. The
+successful command used the environment's installed QuackOSM 0.17.1 (the
+earlier log incorrectly labeled it 0.18.1 at commit `70220ab`) and emitted its
+normal tagged-feature product: 43,482,364 rows in 309.46 seconds, using
+1,972.36 CPU-seconds and 16.98 GiB RSS. Its one
 5.039 GB GeoParquet file contains 10,276,347 Points, 8,968,216 LineStrings,
 24,237,758 Polygon/MultiPolygon relation-or-way rows, and 43 geometry
 collections. After out-of-memory exceptions it reduced way grouping first to
@@ -1937,3 +1939,44 @@ keep the way Arrow/Parquet investigation: the final strict samples still spent
 span was about 75 seconds. Third, attack relation overlay scheduling and its
 long tail; owned assembly and lookup are now sub-second aggregate components.
 The deferred direct-S3 canary remains fourth.
+
+### Same-input QuackOSM product comparison
+
+The earlier QuackOSM result used a smaller Geofabrik Poland file and was not a
+useful current throughput comparison. A fresh run used the exact
+3,466,217,929-byte `poland-bbox.osm.pbf` above and genuinely pinned QuackOSM
+0.18.1 source revision `70220ab`. Both tools received 12 CPU workers, zstd
+level three, source-order/unsorted feature output, and warm local input.
+QuackOSM used 100,000-row Parquet groups and a 24 GB DuckDB memory limit; Rust
+used 64 MiB Arrow batches, its default file-bounded row groups, the complete
+production contract, and the strict total-12-worker runtime.
+
+| product | published rows | wall | CPU | max RSS | final output | peak scratch |
+|---|---:|---:|---:|---:|---:|---:|
+| complete raw rows + geometry | 385,547,031 | **176.99s** | **438.84s** | **6.50 GiB** | ~17.99 GB | **5.006 GB** |
+| QuackOSM tagged features | 58,957,092 | 407.51s | 3,270.56s | 17.83 GiB | 7.235 GB | 56.032 GB |
+
+QuackOSM emitted 14,927,309 tagged nodes, 43,681,860 tagged ways, and 347,923
+tagged relations. Its schema is `feature_id`, tags map, and finished geometry;
+untagged dependency objects are consumed but not published. Rust emitted every
+340,508,438 node, 44,495,932 way, and 542,661 relation with the raw OSM columns,
+refs/members, metadata, nullable geometry, and non-point bbox. Consequently
+this is an architecture/product comparison, not output parity or a geometry-
+correctness result.
+
+Even with 6.54 times fewer result rows, QuackOSM took 2.30 times the wall time,
+7.45 times the CPU, 2.74 times the process RSS, and 11.2 times the scratch.
+It hit its configured memory limit at the initial and 16-million-way grouping
+sizes, successfully retried filtered ways at four million rows per group, then
+retried required relation ways at one million. Peak scratch was sampled once
+per second as allocated filesystem blocks and excludes the final output file.
+The Rust scratch number is the simultaneous mmap-rank node index plus frozen
+relation-way store reported by the pipeline itself.
+
+For capacity planning, Rust therefore needs approximately 5.01 GB (4.66 GiB)
+of transient local space beyond its output. If the 3.47 GB input must also be
+staged on that filesystem, budget 8.47 GB beyond output; the configured 128
+GiB scratch limits are ceilings, not preallocations. Local object-store writes
+stage only the active object before rename rather than duplicating the whole
+output tree. The unique node/relation run children are removed after successful
+telemetry unless their respective keep flags are set.
