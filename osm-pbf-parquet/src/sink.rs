@@ -40,12 +40,13 @@ pub struct ElementSink {
 impl ElementSink {
     pub fn new(filenum: Arc<Mutex<u64>>, osm_type: OSMType) -> OsmPbfParquetResult<Self> {
         let args = ARGS.get().expect("ARGS not initialized");
+        let osm_builder = Box::new(OSMArrowBuilder::for_partition(osm_type.clone()));
 
         Ok(ElementSink {
             osm_type,
             filenum,
 
-            osm_builder: Box::new(OSMArrowBuilder::new()),
+            osm_builder,
             // Created lazily on first batch write so sinks that never
             // receive data don't produce empty parquet files
             writer: None,
