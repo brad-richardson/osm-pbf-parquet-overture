@@ -16,10 +16,10 @@ pub enum OsmPbfParquetError {
     ObjectStorePath(#[from] object_store::path::Error),
     #[error(transparent)]
     TokioJoin(#[from] tokio::task::JoinError),
-    #[error(transparent)]
-    SemaphoreAcquire(#[from] tokio::sync::AcquireError),
 
     // Domain errors
+    #[error("blob read error: {0}")]
+    BlobRead(String),
     #[error("unknown blob type: {0}")]
     UnknownBlobType(String),
     #[error("blob decode error: {0}")]

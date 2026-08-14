@@ -11,7 +11,6 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use osmpbf::{AsyncBlobReader, BlobDecode, Element, PrimitiveBlock};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -63,21 +62,38 @@ pub async fn process_blobs(
         (OSMType::Relation, Arc::new(Mutex::new(0))),
     ]));
 
-    // Avoid too many tasks in memory
+    // Bound both live work and retained task results. The previous semaphore
+    // limited live tasks, but JoinSet results accumulated until EOF and task
+    // failures were not observed until the whole input had been read.
     let active_tasks = (1.5
         * ARGS
             .get()
             .expect("ARGS not initialized")
             .get_worker_threads() as f32) as usize;
-    let semaphore = Arc::new(Semaphore::new(active_tasks));
 
-    let mut join_set = JoinSet::new();
-    while let Some(Ok(blob)) = stream.next().await {
+    let mut join_set: JoinSet<OsmPbfParquetResult<()>> = JoinSet::new();
+    loop {
+        while join_set.len() >= active_tasks {
+            if let Err(error) = join_next_blob_task(&mut join_set).await {
+                join_set.shutdown().await;
+                return Err(error);
+            }
+        }
+
+        let Some(blob_result) = stream.next().await else {
+            break;
+        };
+        let blob = match blob_result {
+            Ok(blob) => blob,
+            Err(error) => {
+                join_set.shutdown().await;
+                return Err(OsmPbfParquetError::BlobRead(error.to_string()));
+            }
+        };
         let sinkpools = sinkpools.clone();
         let filenums = filenums.clone();
-        let permit = semaphore.clone().acquire_owned().await?;
         join_set.spawn(async move {
-            let result = match blob.decode() {
+            match blob.decode() {
                 Ok(BlobDecode::OsmHeader(_)) => Ok(()),
                 Ok(BlobDecode::OsmData(block)) => {
                     process_block(block, sinkpools, filenums).await.map(|_| ())
@@ -86,14 +102,27 @@ pub async fn process_blobs(
                     Err(OsmPbfParquetError::UnknownBlobType(unknown.to_string()))
                 }
                 Err(error) => Err(OsmPbfParquetError::BlobDecode(error.to_string())),
-            };
-            drop(permit);
-            result
+            }
         });
     }
-    while let Some(result) = join_set.join_next().await {
-        result??;
+
+    while !join_set.is_empty() {
+        if let Err(error) = join_next_blob_task(&mut join_set).await {
+            join_set.shutdown().await;
+            return Err(error);
+        }
     }
+    Ok(())
+}
+
+async fn join_next_blob_task(
+    join_set: &mut JoinSet<OsmPbfParquetResult<()>>,
+) -> OsmPbfParquetResult<()> {
+    let result = join_set
+        .join_next()
+        .await
+        .expect("blob task set unexpectedly empty");
+    result??;
     Ok(())
 }
 
